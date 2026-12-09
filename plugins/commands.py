@@ -648,6 +648,63 @@ def _tg_tracker(app, src):
     return tracker
 
 
+def _resolve_direct_blocking(url):
+    """Run plugins/direct_link_generator on `url`.
+
+    Returns (jobs, err):  jobs = None  -> no scraper for this site, use the link as is
+                          jobs = [...] -> [{"url", "name", "header"}] resolved direct links
+                          err  = message when a scraper matched but failed
+    """
+    try:
+        from plugins.direct_link_generator import direct_link_generator
+        from plugins.dlg_helpers import DirectDownloadLinkException
+    except Exception as e:                       # missing optional deps must never break /l
+        print(f"⚠️ direct_link_generator unavailable: {e!r}")
+        return None, None
+    try:
+        res = direct_link_generator(url)
+    except DirectDownloadLinkException as e:
+        msg = str(e)
+        if "No Direct link function found" in msg:
+            return None, None
+        return None, msg.replace("ERROR:", "").strip() or "direct link failed"
+    except Exception as e:
+        return None, f"{e.__class__.__name__}: {e}"
+
+    def hdr(h):
+        if not h:
+            return []
+        return [h] if isinstance(h, str) else [x for x in h if x]
+
+    if isinstance(res, str):
+        return [{"url": res, "name": None, "header": []}], None
+    if isinstance(res, (tuple, list)) and res:
+        return [{"url": res[0], "name": res[2] if len(res) > 2 else None,
+                 "header": hdr(res[1]) if len(res) > 1 else []}], None
+    if isinstance(res, dict):
+        header = hdr(res.get("header"))
+        jobs = []
+        for c in res.get("contents") or []:
+            if c.get("url"):
+                jobs.append({"url": c["url"], "name": c.get("filename"), "header": header})
+        return (jobs or None), (None if jobs else "no files found")
+    return None, "unknown direct link result"
+
+
+async def _aria_start(url, name=None, header=None):
+    options = {
+        "dir": GLOBAL_STATE["DOWNLOAD_DIR"],
+        "max-connection-per-server": "4",
+        "min-split-size": "1M",
+        "split": "4",
+    }
+    if name:
+        options["out"] = str(name)
+    if header:
+        options["header"] = list(header)
+    return await asyncio.to_thread(ARIA2_API.add_uris, [url], options)
+
+
 async def _leech_one(app, m, url, src, extract_mode, rename_to, zip_opt, new_dash=True):
     """Start ONE leech task from a link (Aria2) or a Telegram message with a file."""
     if src is not None:
@@ -656,21 +713,35 @@ async def _leech_one(app, m, url, src, extract_mode, rename_to, zip_opt, new_das
             app, m, gid, _tg_tracker(app, src), extract_mode,
             mode_tag="#Extract | #Telegram" if extract_mode else "#Leech | #Telegram",
             rename_to=rename_to, engine=f"Telegram · Pyrogram v{_pyro_ver()}", zip_opt=zip_opt, new_dash=new_dash)
-    try:
-        options = {
-            "dir": GLOBAL_STATE["DOWNLOAD_DIR"],
-            "max-connection-per-server": "4",
-            "min-split-size": "1M",
-            "split": "4",
-        }
-        dl = await asyncio.to_thread(ARIA2_API.add_uris, [url], options)
-    except Exception as e:
-        return await reply_message_async(m, f"Failed to start download: {e}", parse_mode=None)
-    await _run_task(
-        app, m, dl.gid, _aria_tracker(dl), extract_mode,
-        mode_tag="#Extract | #Aria2" if extract_mode else "#Leech | #Aria2",
-        rename_to=rename_to, engine=f"Aria2 v{GLOBAL_STATE.get('ARIA_VER', '?')}",
-        zip_opt=zip_opt, new_dash=new_dash)
+
+    # hoster links (gofile, mediafire, hubcloud, terabox, ...) -> direct link(s) first
+    jobs = [{"url": url, "name": None, "header": []}]
+    if url.startswith(("http://", "https://")):
+        resolved, err = await asyncio.to_thread(_resolve_direct_blocking, url)
+        if err:
+            return await reply_message_async(m, f"❌ Direct link failed: {err}", parse_mode=None)
+        if resolved:
+            jobs = resolved[:MULTI_MAX]
+            if len(resolved) > 1:
+                await reply_message_async(m, f"📂 <b>{len(resolved)}</b> files found in that link"
+                                          + (f" (taking first {MULTI_MAX})" if len(resolved) > MULTI_MAX else ""),
+                                          parse_mode=enums.ParseMode.HTML)
+
+    async def one(i, job):
+        try:
+            dl = await _aria_start(job["url"], job["name"], job["header"])
+        except Exception as e:
+            return await reply_message_async(m, f"Failed to start download: {e}", parse_mode=None)
+        await _run_task(
+            app, m, dl.gid, _aria_tracker(dl), extract_mode,
+            mode_tag="#Extract | #Aria2" if extract_mode else "#Leech | #Aria2",
+            rename_to=rename_to if len(jobs) == 1 else None,
+            engine=f"Aria2 v{GLOBAL_STATE.get('ARIA_VER', '?')}",
+            zip_opt=zip_opt, new_dash=new_dash and i == 0)
+
+    if len(jobs) == 1:
+        return await one(0, jobs[0])
+    await asyncio.gather(*[one(i, j) for i, j in enumerate(jobs)])
 
 
 MULTI_MAX = 20
