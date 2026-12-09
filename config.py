@@ -174,6 +174,15 @@ UPSTREAM_BRANCH = get_env_variable("UPSTREAM_BRANCH", "main")
 UPDATE_KEEP_FILES = get_env_variable("UPDATE_KEEP_FILES", "")   # e.g. "config.py,cookies.txt"
 
 # =================
+# Direct link generator (plugins/direct_link_generator.py) - all optional
+# =================
+DEBRID_LINK_API = get_env_variable("DEBRID_LINK_API", "")
+FILELION_API = get_env_variable("FILELION_API", "")
+STREAMWISH_API = get_env_variable("STREAMWISH_API", "")
+INSTADL_API = get_env_variable("INSTADL_API", "")
+HUBCLOUD_PROXY = get_env_variable("HUBCLOUD_PROXY", "")   # http://user:pass@host:port
+
+# =================
 # Telegram command menu (the "/" list) — set automatically on every start
 # =================
 SET_COMMANDS = str(get_env_variable("SET_COMMANDS", "True")).lower() in ("1", "true", "yes")

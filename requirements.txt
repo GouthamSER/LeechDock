@@ -14,3 +14,9 @@ yt-dlp[default]
 psutil
 langcodes
 language_data
+requests
+cloudscraper
+beautifulsoup4
+lxml
+pyaes
+curl_cffi
