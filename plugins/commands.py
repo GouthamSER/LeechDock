@@ -1645,15 +1645,22 @@ def _dashboard_tasks(chat_id):
     return tasks
 
 
+def _cbar(pct, cells=12):
+    """[●●●●○○○○○○○○] bar used by the dashboard and /stats pages."""
+    p = min(max(float(pct or 0), 0), 100)
+    full = int(round(p / 100 * cells))
+    return "[" + "●" * full + "○" * (cells - full) + "]"
+
+
 def _bot_stats(snap, uptime, dl_speed, ul_speed, n, page=1, pages=1):
-    """BOT STATS footer: Page | Tasks, a rule, then paired bold-label rows."""
+    """⌬ Bot Stats footer (tree style)."""
+    free_pct = snap["free"] * 100 / max(snap["total"], 1)
     return (
-        f"<b>Page:</b> {page}/{pages} | <b>Tasks:</b> {n}\n"
-        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
-        f"<b>CPU:</b> {snap['cpu']:.1f}% | <b>RAM:</b> {snap['ram']:.1f}%\n"
-        f"<b>Free:</b> {format_size(snap['free'])} | <b>Uptime:</b> {uptime}\n"
-        f"<b>IN:</b> {format_size(snap['net_in'])} | <b>OUT:</b> {format_size(snap['net_out'])}\n"
-        f"<b>DL:</b> {format_size(dl_speed)}/s | <b>UL:</b> {format_size(ul_speed)}/s"
+        "⌬ <b><u>Bot Stats</u></b>\n"
+        f"├ <b>CPU</b> → {snap['cpu']:.1f}% | <b>F</b> → {format_size(snap['free'])} [{free_pct:.1f}%]\n"
+        f"├ <b>RAM</b> → {snap['ram']:.1f}% | <b>UP</b> → {uptime}\n"
+        f"├ <b>IN</b> → {format_size(snap['net_in'])} | <b>OUT</b> → {format_size(snap['net_out'])}\n"
+        f"└ <b>DL</b> → {format_size(dl_speed)}/s | <b>UL</b> → {format_size(ul_speed)}/s"
     )
 
 
@@ -1719,47 +1726,44 @@ async def render_dashboard(app, chat_id, page):
                 eta_str = "~"
             icon = {"⬇️ DL": "📥", "⬆️ UL": "📤"}.get(t["kind"], "🗜")
             elapsed = time.time() - t["root_start"]
-            mode = t["out_mode"] or t["in_mode"]
 
-            def _kv(k, v):
-                return f"<code>{k:<7}: </code>{v}"
+            elapsed = time.time() - t["root_start"]
+            total_t = time_fmt(elapsed + (eta if eta_str != "~" else 0)) if eta_str != "~" else "~"
             rows = [
                 f"<b>Task By</b> {_mention(t['user_first'], t['user_id'])}",
-                f"{leech_bar(pct)}  <b>{pct:.2f}%</b>",
-                _kv("Status", _html.escape(t["status"])),
-                _kv("Done", format_size(t["done"])),
-                _kv("Total", format_size(t["total"])),
-                _kv("Speed", format_speed(t["speed"])),
-                _kv("ETA", eta_str),
-                _kv("Past", time_fmt(elapsed)),
-                _kv("Engine", _html.escape(str(t["engine"]))),
-                _kv("Mode", _html.escape(mode)),
+                f"( <code>#ID{t['user_id']}</code> ) " + (f'<a href="tg://user?id={t["user_id"]}">[Link]</a>' if t["user_id"] else ""),
+                f"├ <code>{_cbar(pct)}</code> <b>{pct:.2f}%</b>",
+                f"├ <b>Processed</b> → {format_size(t['done'])} of {format_size(t['total'])}",
+                f"├ <b>Status</b> → {_html.escape(t['status'])}",
+                f"├ <b>Speed</b> → {format_speed(t['speed'])}",
+                f"├ <b>Time</b> → {time_fmt(elapsed)} of {total_t} ( {eta_str} )",
+                f"├ <b>Engine</b> → {_html.escape(str(t['engine']))}",
             ]
             if t["extra"]:
-                rows.append(t["extra"])
-            body = "<blockquote>" + "\n".join(rows) + "</blockquote>" + f"\n<b>Stop :</b> /c_{t['gid']}"
+                rows.append(f"├ {t['extra']}")
+            rows += [
+                f"├ <b>In Mode</b> → {_html.escape(t['in_mode'] or t['out_mode'])}",
+                f"├ <b>Out Mode</b> → {_html.escape(t['out_mode'])}",
+                f"└ <b>Stop</b> → /c_{t['gid']}",
+            ]
+            body = "\n".join(rows)
             blocks.append((idx, icon, str(t["name"]), body))
 
         # full file names; if the page would pass Telegram's 4096 limit, cut names down
         for cut in (None, 80, 50, 30):
-            msg = "".join(f"{i}. {ic} <i>{_html.escape(nm if cut is None else nm[:cut])}</i>\n{body}\n\n"
+            msg = "".join(f"<b>{i}.</b> <i>{_html.escape(nm if cut is None else nm[:cut])}</i>\n\n{body}\n\n"
                           for i, ic, nm, body in blocks)
             if len(msg) <= 3300:
                 break
         msg += _bot_stats(snap, uptime, dl_speed, ul_speed, n, page, pages)
 
+    rows = [[InlineKeyboardButton("📜 TStats", callback_data="dash_tstats"),
+             InlineKeyboardButton("♻️ Refresh", callback_data="dash_refresh")]]
     if pages > 1:
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("☰", callback_data="dash_ov")],
-            [InlineKeyboardButton("❮❮", callback_data="dash_prev"),
-             InlineKeyboardButton(f"♻️ {page}/{pages}", callback_data="dash_refresh"),
-             InlineKeyboardButton("❯❯", callback_data="dash_next")],
-        ])
-    else:
-        keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("☰", callback_data="dash_ov"),
-            InlineKeyboardButton("♻️", callback_data="dash_refresh"),
-        ]])
+        rows.append([InlineKeyboardButton("❮❮", callback_data="dash_prev"),
+                     InlineKeyboardButton(f"{page}/{pages}", callback_data="dash_refresh"),
+                     InlineKeyboardButton("❯❯", callback_data="dash_next")])
+    keyboard = InlineKeyboardMarkup(rows)
     return msg, keyboard, page
 
 
@@ -1847,6 +1851,14 @@ async def dashboard_callback_handler(app, cq: CallbackQuery):
             pass
         return await cq.answer("Closed.")
 
+    if cq.data == "dash_tstats":
+        text, kb = await _stats_main()
+        try:
+            await cq.message.reply(text, parse_mode=enums.ParseMode.HTML, reply_markup=kb, quote=False)
+        except Exception as e:
+            print(f"⚠️ TStats send failed: {e!r}")
+        return await cq.answer()
+
     if cq.data == "dash_ov":   # ☰ overview popup
         tasks = _dashboard_tasks(chat_id)
         c = lambda k: sum(1 for t in tasks if t["kind"] == k)
@@ -1872,51 +1884,234 @@ async def dashboard_callback_handler(app, cq: CallbackQuery):
         await cq.answer()
 
 
-# ================= STATS =================
+# ================= STATS (/stats, /st) =================
+# Menu message with buttons -> Bot / OS / Repo / Pkgs / Task Limits pages, each with Back + Close.
+
+def _st_kb(main=False):
+    if main:
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("Bot Stats", callback_data="st_bot"), InlineKeyboardButton("OS Stats", callback_data="st_os")],
+            [InlineKeyboardButton("Repo Stats", callback_data="st_repo"), InlineKeyboardButton("Pkgs Stats", callback_data="st_pkg")],
+            [InlineKeyboardButton("Task Limits", callback_data="st_lim"), InlineKeyboardButton("Close", callback_data="st_close")],
+        ])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="st_back"),
+                                  InlineKeyboardButton("Close", callback_data="st_close")]])
+
+
+async def _stats_main():
+    return "⌬ <b>Bot &amp; OS Statistics!</b>", _st_kb(True)
+
+
+def _tree(title, rows):
+    """⌬ TITLE :\n┌ a\n├ b\n└ c"""
+    out = [f"⌬ <b>{title} :</b>"]
+    for i, r in enumerate(rows):
+        out.append(("┌ " if i == 0 and len(rows) > 1 else "└ " if i == len(rows) - 1 else "├ ") + r)
+    return "\n".join(out)
+
+
+def _gb(n):
+    return format_size(n)
+
+
+def _page_bot():
+    import psutil
+    vm, sw = psutil.virtual_memory(), psutil.swap_memory()
+    try:
+        du = shutil.disk_usage(GLOBAL_STATE["DOWNLOAD_DIR"])
+    except Exception:
+        du = None
+    try:
+        io = psutil.disk_io_counters()
+        rd, wr = _gb(io.read_bytes), _gb(io.write_bytes)
+    except Exception:
+        rd = wr = "n/a"
+    parts = [_tree("BOT STATISTICS", [
+        f"Bot Uptime : <b>{time_fmt(time.time() - BOT_START)}</b>",
+        f"Uploader : <b>{_html.escape(str(GLOBAL_STATE.get('ENGINE_NAME', '?')))} v{_pyro_ver()}</b>",
+    ])]
+    parts.append(_tree("RAM ( MEMORY )", [
+        f"<code>{_cbar(vm.percent)}</code> {vm.percent:.1f}%",
+        f"U : {_gb(vm.used)} | F : {_gb(vm.available)} | T : {_gb(vm.total)}"]))
+    parts.append(_tree("SWAP MEMORY", [
+        f"<code>{_cbar(sw.percent)}</code> {sw.percent:.1f}%",
+        f"U : {_gb(sw.used)} | F : {_gb(sw.free)} | T : {_gb(sw.total)}"]))
+    if du:
+        parts.append(_tree("DISK", [
+            f"<code>{_cbar(du.used * 100 / du.total)}</code> {du.used * 100 / du.total:.1f}%",
+            f"Total Disk Read : {rd}", f"Total Disk Write : {wr}",
+            f"U : {_gb(du.used)} | F : {_gb(du.free)} | T : {_gb(du.total)}"]))
+    return "\n\n".join(parts)
+
+
+def _page_os():
+    import platform
+    import psutil
+    n = psutil.net_io_counters()
+    try:
+        freq = f"{psutil.cpu_freq().current / 1000:.2f} GHz"
+    except Exception:
+        freq = "n/a"
+    try:
+        la = [x / (os.cpu_count() or 1) * 100 for x in os.getloadavg()]
+        load = f"{la[0]:.2f}%, {la[1]:.2f}%, {la[2]:.2f}% (1m, 5m, 15m)"
+    except Exception:
+        load = "n/a"
+    phys, logical = psutil.cpu_count(logical=False) or 0, psutil.cpu_count(logical=True) or 0
+    try:
+        usable = len(os.sched_getaffinity(0))
+    except Exception:
+        usable = logical
+    cpu = psutil.cpu_percent(interval=None)
+    parts = [
+        _tree("OS SYSTEM", [
+            f"OS Uptime : <b>{time_fmt(time.time() - psutil.boot_time())}</b>",
+            f"OS Version : <b>{_html.escape(platform.version())}</b>",
+            f"OS Arch : <b>{_html.escape(platform.platform())}</b>"]),
+        _tree("NETWORK STATS", [
+            f"Upload Data : <b>{_gb(n.bytes_sent)}</b>",
+            f"Download Data : <b>{_gb(n.bytes_recv)}</b>",
+            f"Pkts Sent : <b>{n.packets_sent // 1000}k</b>",
+            f"Pkts Received : <b>{n.packets_recv // 1000}k</b>",
+            f"Total I/O Data : <b>{_gb(n.bytes_sent + n.bytes_recv)}</b>"]),
+        _tree("CPU", [
+            f"<code>{_cbar(cpu)}</code> {cpu:.1f}%",
+            f"CPU Frequency : <b>{freq}</b>",
+            f"System Avg Load : <b>{load}</b>",
+            f"P-Core(s) : <b>{phys}</b> | V-Core(s) : <b>{max(logical - phys, 0)}</b>",
+            f"Total Core(s) : <b>{logical}</b>",
+            f"Usable CPU(s) : <b>{usable}</b>"]),
+    ]
+    return "\n\n".join(parts)
+
+
+async def _git_out(*args):
+    try:
+        p = await asyncio.create_subprocess_exec(
+            "git", "-c", "safe.directory=*", *args, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        out, _ = await asyncio.wait_for(p.communicate(), 15)
+        return out.decode().strip() if p.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+async def _page_repo():
+    cur = await _git_out("rev-parse", "--short", "HEAD")
+    when = await _git_out("log", "-1", "--format=%cd (%cr)", "--date=format:%d/%m/%Y")
+    msg = await _git_out("log", "-1", "--format=%s")
+    branch = os.environ.get("UPSTREAM_BRANCH", "") or await _git_out("rev-parse", "--abbrev-ref", "HEAD") or "main"
+    latest = ""
+    if await _git_out("remote"):
+        r = await _git_out("ls-remote", "origin", f"refs/heads/{branch}")
+        latest = r.split()[0][:7] if r else ""
+    if not cur:
+        return _tree("REPO STATISTICS", ["Not a git checkout (no update info)"])
+    if latest and latest != cur:
+        remark = "Update available. Send /restart to update."
+    elif latest:
+        remark = "Bot is up to date"
+    else:
+        remark = "Could not reach the repo"
+    return (_tree("REPO STATISTICS", [
+        f"Bot Updated : <b>{_html.escape(when or '?')}</b>",
+        f"Current Version : <b>{cur}</b>",
+        f"Latest Version : <b>{latest or '?'}</b>",
+        f"Last ChangeLog : {_html.escape(msg or '?')[:120]}"])
+        + f"\n\n⌬ <b>REMARKS :</b> {remark}")
+
+
+async def _page_pkg():
+    import platform
+
+    async def ver(cmd):
+        try:
+            p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                     stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await asyncio.wait_for(p.communicate(), 8)
+            return out.decode().splitlines()[0] if out else "?"
+        except Exception:
+            return "n/a"
+    ff = await ver(["ffmpeg", "-version"])
+    ff = ff.split()[2] if ff.startswith("ffmpeg version") else "n/a"
+    try:
+        import py7zr
+        z7 = py7zr.version.__version__
+    except Exception:
+        z7 = "n/a"
+    try:
+        import aiohttp
+        aio = aiohttp.__version__
+    except Exception:
+        aio = "n/a"
+    qbv = f"v{qb.version()}" if qb.QBIT_AVAILABLE and await qb.ping() else "not running"
+    rows = [f"python: <b>v{platform.python_version()}</b>",
+            f"aria2: <b>v{GLOBAL_STATE.get('ARIA_VER', '?')}</b>",
+            f"qBittorrent: <b>{qbv}</b>",
+            f"yt-dlp: <b>v{_html.escape(str(ytdl.version()))}</b>",
+            f"ffmpeg: <b>{'v' + _html.escape(ff) if ff != 'n/a' else ff}</b>",
+            f"py7zr: <b>{'v' + z7 if z7 != 'n/a' else z7}</b>",
+            f"Aiohttp: <b>{'v' + aio if aio != 'n/a' else aio}</b>",
+            f"Pyrogram: <b>v{_pyro_ver()}</b>"]
+    return _tree("Packages Statistics", rows)
+
+
+def _page_limits():
+    act = GLOBAL_STATE["ACTIVE"]
+    dls = sum(1 for i in act.values() if i.get("kind") == "⬇️ DL")
+    uls = sum(1 for i in act.values() if i.get("kind") == "⬆️ UL")
+    mu = config.MAX_UPLOADS or "unlimited"
+    return _tree("TASK LIMITS", [
+        f"Active Downloads : <b>{dls}</b>",
+        f"Active Uploads : <b>{uls}</b>",
+        f"Max Uploads : <b>{mu}</b>",
+        f"Max TG Downloads : <b>{config.MAX_TG_DOWNLOADS}</b>",
+        f"Parallel Transmissions : <b>{config.MAX_TRANSMISSIONS}</b>",
+        f"Dashboard Page Size : <b>{DASH_PAGE_SIZE}</b>",
+        f"Torrent Stall Timeout : <b>{(str(config.QBIT_STALL_TIMEOUT // 60) + ' min') if config.QBIT_STALL_TIMEOUT else 'off'}</b>",
+        f"Upload PM Copy : <b>{'on' if config.LEECH_PM else 'off'}</b>",
+    ])
+
 
 async def stats_handler(app, m: Message):
     if not is_authorized(m):
         return await _deny(m)
-    cpu, ram, free_disk, free_pct, uptime_str = await _get_system_stats(app)
+    text, kb = await _stats_main()
+    await reply_message_async(m, text, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
 
+
+async def stats_callback_handler(app, cq: CallbackQuery):
+    chat_id = cq.message.chat.id
+    uid = cq.from_user.id if cq.from_user else 0
+    if config.OWNER_ID != _OWNER_PLACEHOLDER and not (
+            uid == config.OWNER_ID or uid in config.AUTH_USERS or chat_id in config.AUTH_CHATS):
+        return await cq.answer("Not authorized.", show_alert=True)
+    d = cq.data
+    if d == "st_close":
+        try:
+            await cq.message.delete()
+        except Exception:
+            pass
+        return await cq.answer()
     try:
-        import py7zr
-        sevenzip = f"py7zr {py7zr.version.__version__}"
-    except Exception:
-        sevenzip = "not installed"
-
-    qb_line = "not running"
-    if qb.QBIT_AVAILABLE and await qb.ping():
-        qb_line = f"v{qb.version()}"
-
-    try:
-        du = await asyncio.to_thread(shutil.disk_usage, GLOBAL_STATE["DOWNLOAD_DIR"])
-        disk = f"F: {du.free / 1024**3:.1f}GB | T: {du.total / 1024**3:.1f}GB [{du.used * 100 / du.total:.0f}% used]"
-    except Exception:
-        disk = "unavailable"
-
-    text = (
-        "🤖 <b>Bot Status Report</b>\n"
-        "--- System ---\n"
-        f"┠ CPU Load: <b>{cpu}%</b>\n"
-        f"┠ RAM Usage: <b>{ram}%</b>\n"
-        f"┖ Disk: <b>{disk}</b>\n\n"
-        "--- Engines ---\n"
-        f"┠ Aria2: <b>v{GLOBAL_STATE.get('ARIA_VER', '?')}</b>\n"
-        f"┠ qBittorrent: <b>{qb_line}</b>\n"
-        f"┠ yt-dlp: <b>{ytdl.version()}</b>\n"
-        f"┠ Upload: <b>{_html.escape(str(GLOBAL_STATE.get('ENGINE_NAME', '?')))}</b>\n"
-        f"┖ Extract: <b>{sevenzip}</b>\n\n"
-        "--- Activity ---\n"
-        f"┠ Active DLs: <b>{GLOBAL_STATE['DOWNLOAD_COUNT']}</b>\n"
-        f"┠ Active ULs: <b>{GLOBAL_STATE['UPLOAD_COUNT']}</b>\n"
-        f"┠ Total DL Time: <b>{time_fmt(GLOBAL_STATE['TOTAL_DOWNLOAD_TIME'])}</b>\n"
-        f"┠ Total UL Time: <b>{time_fmt(GLOBAL_STATE['TOTAL_UPLOAD_TIME'])}</b>\n"
-        f"┖ Uptime: <b>{uptime_str}</b>"
-    )
-    await reply_message_async(m, text, parse_mode=enums.ParseMode.HTML)
-
-
+        if d == "st_back":
+            text, kb = await _stats_main()
+        else:
+            kb = _st_kb()
+            text = {"st_bot": lambda: asyncio.to_thread(_page_bot),
+                    "st_os": lambda: asyncio.to_thread(_page_os),
+                    "st_repo": _page_repo,
+                    "st_pkg": _page_pkg,
+                    "st_lim": lambda: asyncio.to_thread(_page_limits)}[d]
+            text = await text()
+        await cq.edit_message_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
+        await cq.answer()
+    except FloodWait as e:
+        await cq.answer(f"Flood control: {e.value}s", show_alert=True)
+    except Exception as e:
+        if "MESSAGE_NOT_MODIFIED" not in str(e):
+            print(f"⚠️ stats page error: {e!r}")
+        await cq.answer()
 
 
 # ================= yt-dlp (/y) =================
@@ -2577,6 +2772,7 @@ def register_handlers(app, aria2_api, state_vars):
 
     app.on_callback_query(filters.regex("^status_"))(status_callback_handler)
     app.on_callback_query(filters.regex("^dash_"))(dashboard_callback_handler)
+    app.on_callback_query(filters.regex("^st_"))(stats_callback_handler)
     app.on_callback_query(filters.regex("^us_"))(settings_callback_handler)
     app.on_callback_query(filters.regex("^ytq "))(ytq_callback_handler)
     app.on_callback_query(filters.regex("^botrestart"))(restart_callback_handler)
