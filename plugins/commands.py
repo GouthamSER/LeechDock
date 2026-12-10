@@ -2444,22 +2444,32 @@ async def on_startup(app):
     if config.SET_COMMANDS:
         cmds = [BotCommand(n[:32].lower(), d[:256]) for n, d in BOT_COMMANDS]
         # Telegram shows the MOST SPECIFIC list: an old list set for private chats / groups (or by
-        # BotFather) hides the default one. So push the same list to every scope, not just default.
-        scopes = [BotCommandScopeDefault(), BotCommandScopeAllPrivateChats(),
-                  BotCommandScopeAllGroupChats(), BotCommandScopeAllChatAdministrators()]
-        for attempt in range(1, 6):
-            try:
-                for sc in scopes:
-                    await app.delete_bot_commands(scope=sc)       # drop stale list first
+        # BotFather) hides the default one. So push the same list to every scope, each one on its own
+        # (one failing scope must never block the others - default scope goes first).
+        scopes = [("default", BotCommandScopeDefault()), ("private", BotCommandScopeAllPrivateChats()),
+                  ("groups", BotCommandScopeAllGroupChats()), ("admins", BotCommandScopeAllChatAdministrators())]
+        okay = []
+        for sname, sc in scopes:
+            for attempt in range(1, 4):
+                try:
+                    if sname != "default":
+                        try:
+                            await app.delete_bot_commands(scope=sc)      # drop stale list first (best effort)
+                        except Exception:
+                            pass
                     await app.set_bot_commands(cmds, scope=sc)
-                print(f"✅ Bot command menu set ({len(cmds)} commands, {len(scopes)} scopes)")
-                break
-            except FloodWait as e:
-                print(f"⏳ set_bot_commands FloodWait {e.value}s")
-                await asyncio.sleep(int(e.value) + 1)
-            except Exception as e:
-                print(f"⚠️ set_bot_commands failed (try {attempt}/5): {e!r}")
-                await asyncio.sleep(3 * attempt)
+                    okay.append(sname)
+                    break
+                except FloodWait as e:
+                    print(f"⏳ set_bot_commands[{sname}] FloodWait {e.value}s")
+                    await asyncio.sleep(int(e.value) + 1)
+                except Exception as e:
+                    print(f"⚠️ set_bot_commands[{sname}] failed (try {attempt}/3): {e!r}")
+                    await asyncio.sleep(3 * attempt)
+        if "default" in okay:
+            print(f"✅ Bot command menu set ({len(cmds)} commands; scopes: {', '.join(okay)})")
+        else:
+            print("❌ Bot command menu NOT set - use BotFather /setcommands with the list in the README")
     else:
         print("ℹ️ SET_COMMANDS is off - command menu not pushed")
 
