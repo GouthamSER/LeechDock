@@ -1,4 +1,6 @@
-# 🚀 LDM — Aria2 · qBittorrent · yt-dlp Leech Bot
+<p align="center"><img src="assets/logo.png" width="140"></p>
+
+# 🚀 LeechDock — Aria2 · qBittorrent · yt-dlp Leech Bot
 
 Telegram leech bot (wzgram / Pyrogram) that downloads with **Aria2**, **qBittorrent** or **yt-dlp**, then uploads to Telegram. Leechv2-style commands, dashboard, name rules, captions and per-user settings.
 
