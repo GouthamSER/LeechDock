@@ -139,6 +139,8 @@ LEECH_CAPTION = get_env_variable(
     "Lang 🧩: <i>{languages}</i>\nSub 📄: <i>{subtitles}</i>")
 # Leech into this chat instead of the command chat (0 = same chat). Optional dump channel.
 LEECH_DUMP = int(get_env_variable("LEECH_DUMP", 0))
+# When a dump chat is used, ALSO copy every upload to the user's PM with the bot (needs /start once).
+LEECH_PM = str(get_env_variable("LEECH_PM", "True")).lower() in ("1", "true", "yes")
 
 # =================
 # MongoDB (per-user settings: upload type + thumbnail). Optional.
@@ -172,15 +174,6 @@ YTDL_OPTIONS = get_env_variable("YTDL_OPTIONS", "")
 UPSTREAM_REPO = get_env_variable("UPSTREAM_REPO", "")
 UPSTREAM_BRANCH = get_env_variable("UPSTREAM_BRANCH", "main")
 UPDATE_KEEP_FILES = get_env_variable("UPDATE_KEEP_FILES", "")   # e.g. "config.py,cookies.txt"
-
-# =================
-# Direct link generator (plugins/direct_link_generator.py) - all optional
-# =================
-DEBRID_LINK_API = get_env_variable("DEBRID_LINK_API", "")
-FILELION_API = get_env_variable("FILELION_API", "")
-STREAMWISH_API = get_env_variable("STREAMWISH_API", "")
-INSTADL_API = get_env_variable("INSTADL_API", "")
-HUBCLOUD_PROXY = get_env_variable("HUBCLOUD_PROXY", "")   # http://user:pass@host:port
 
 # =================
 # Telegram command menu (the "/" list) — set automatically on every start
