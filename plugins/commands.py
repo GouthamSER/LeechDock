@@ -18,6 +18,7 @@ import shutil
 from pathlib import Path
 import config
 from plugins import qbit as qb
+from plugins import trackers
 from plugins import usersettings as us
 from plugins import ytdl
 from plugins.caption_utils import build_caption, validate_template
@@ -805,18 +806,6 @@ async def leech_handler(app, m: Message):
 
 # ----- Aria2: /ql (magnet / .torrent) -----
 
-_ARIA_TRACKERS = ",".join([
-    "udp://tracker.opentrackr.org:1337/announce", "udp://open.tracker.cl:1337/announce",
-    "udp://tracker.openbittorrent.com:6969/announce", "udp://exodus.desync.com:6969/announce",
-    "udp://tracker.torrent.eu.org:451/announce", "udp://explodie.org:6969/announce",
-    "udp://tracker.dler.org:6969/announce", "udp://open.stealth.si:80/announce",
-    "udp://tracker-udp.gbitt.info:80/announce", "udp://tracker.theoks.net:6969/announce",
-    "udp://tracker.bittor.pw:1337/announce", "udp://opentracker.i2p.rocks:6969/announce",
-    "http://tracker.openbittorrent.com:80/announce", "http://tracker.opentrackr.org:1337/announce",
-    "https://tracker.gbitt.info:443/announce", "https://tracker.tamersunion.org:443/announce",
-])
-
-
 async def _download_torrent_doc(app, replied):
     """If `replied` is a .torrent document, download it and return its local path."""
     if not (replied and replied.document):
@@ -875,7 +864,7 @@ async def ql_handler(app, m: Message):
         "max-connection-per-server": "4",
         "seed-time": "0",
         "bt-stop-timeout": "600",
-        "bt-tracker": _ARIA_TRACKERS,
+        "bt-tracker": trackers.csv(),
         "bt-tracker-connect-timeout": "10",
         "bt-tracker-timeout": "10",
         "enable-dht": "true",
@@ -2473,6 +2462,12 @@ async def on_startup(app):
                 await asyncio.sleep(3 * attempt)
     else:
         print("ℹ️ SET_COMMANDS is off - command menu not pushed")
+
+    # live public tracker list -> qBit + Aria2 (background, built-in list works offline)
+    try:
+        asyncio.create_task(trackers.auto_refresh(qb.set_trackers))
+    except Exception as e:
+        print(f"⚠️ tracker refresh not started: {e!r}")
 
     # 2) saved auth / cookies (MongoDB) - each step isolated
     try:

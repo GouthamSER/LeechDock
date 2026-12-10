@@ -14,6 +14,7 @@ import os
 import re
 
 import config
+from plugins import trackers
 
 try:
     from aioqbt.client import create_client
@@ -51,26 +52,6 @@ LOW_RAM_PREFS = {
     "lsd": True,
 }
 
-EXTRA_TRACKERS = [
-    "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.tracker.cl:1337/announce",
-    "udp://tracker.openbittorrent.com:6969/announce",
-    "udp://exodus.desync.com:6969/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
-    "udp://explodie.org:6969/announce",
-    "udp://tracker.dler.org:6969/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker-udp.gbitt.info:80/announce",
-    "udp://tracker.theoks.net:6969/announce",
-    "udp://tracker.bittor.pw:1337/announce",
-    "udp://opentracker.i2p.rocks:6969/announce",
-    "http://tracker.openbittorrent.com:80/announce",
-    "http://tracker.opentrackr.org:1337/announce",
-    "https://tracker.gbitt.info:443/announce",
-    "https://tracker.tamersunion.org:443/announce",
-]
-
-
 # ───────────────────────── client ─────────────────────────
 
 async def get_client():
@@ -104,11 +85,20 @@ async def _apply_prefs(c):
     prefs = dict(LOW_RAM_PREFS)
     prefs["save_path"] = os.path.abspath(config.DOWNLOAD_DIR)
     prefs["add_trackers_enabled"] = True
-    prefs["add_trackers"] = "\n".join(EXTRA_TRACKERS)
+    prefs["add_trackers"] = "\n".join(trackers.get())
     try:
         await c.app.set_preferences(prefs)
     except Exception as e:
         print(f"⚠️ qBit prefs not applied: {e}")
+
+
+async def set_trackers(tracker_list):
+    """Re-apply the extra tracker list (called after a live refresh). Best effort."""
+    try:
+        c = await get_client()
+        await c.app.set_preferences({"add_trackers_enabled": True, "add_trackers": "\n".join(tracker_list)})
+    except Exception as e:
+        print(f"⚠️ qBit trackers not updated: {e}")
 
 
 async def ping():
