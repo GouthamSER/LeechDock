@@ -422,43 +422,91 @@ def split_file(path, part_size, chunk=8 * 1024 * 1024):
 
 # ================= UPLOAD =================
 
+def _upload_cancelled(gid):
+    entry = GLOBAL_STATE["ACTIVE"].get(gid)
+    return entry is None or bool(entry.get("cancel"))
+
+
 async def _send_with_retry(app, chat_id, path, gid, offset, total, caption, kind="doc", thumb=None, extra=None):
     """send_document with progress, FloodWait handling and 2 retries on network
-    errors (10s, 20s backoff). Cancel is honoured immediately."""
+    errors (10s, 20s backoff). Cancel REALLY stops the transfer: the fork swallows exceptions raised
+    in the progress callback, so we (1) ask pyrogram to stop_transmission() and (2) cancel the send
+    task itself. Returns the sent Message."""
     start = time.time()
 
     def progress(current, _total):
         entry = GLOBAL_STATE["ACTIVE"].get(gid)
         if entry is None or entry.get("cancel"):
+            stop = getattr(app, "stop_transmission", None)
+            if stop:
+                stop()                       # raises StopTransmission inside pyrogram's upload loop
             raise Exception(CANCEL_MSG)
         el = time.time() - start
         entry["progress"] = {"done": offset + current, "total": total,
                              "speed": current / el if el > 0 else 0}
 
+    async def send():
+        if kind == "video":
+            return await app.send_video(
+                chat_id, path, caption=caption, parse_mode=enums.ParseMode.HTML,
+                thumb=thumb, progress=progress, **(extra or {})
+            )
+        return await app.send_document(
+            chat_id, path, caption=caption, parse_mode=enums.ParseMode.HTML,
+            thumb=thumb, progress=progress
+        )
+
     delays = [10, 20]
     for attempt in range(len(delays) + 1):
+        if _upload_cancelled(gid):
+            raise Exception(CANCEL_MSG)
+        task = asyncio.create_task(send())
         try:
-            if kind == "video":
-                return await app.send_video(
-                    chat_id, path, caption=caption, parse_mode=enums.ParseMode.HTML,
-                    thumb=thumb, progress=progress, **(extra or {})
-                )
-            return await app.send_document(
-                chat_id, path, caption=caption, parse_mode=enums.ParseMode.HTML,
-                thumb=thumb, progress=progress
-            )
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.5)
+                if _upload_cancelled(gid) and not task.done():
+                    task.cancel()
+                    break
+            try:
+                res = await task
+            except asyncio.CancelledError:
+                if _upload_cancelled(gid):
+                    raise Exception(CANCEL_MSG)
+                raise
+            if _upload_cancelled(gid):       # StopTransmission makes send_* return None quietly
+                raise Exception(CANCEL_MSG)
+            return res
         except FloodWait as e:
             await asyncio.sleep(e.value + 1)
         except (ConnectionError, TimeoutError, asyncio.TimeoutError, OSError) as e:
-            cancelled = GLOBAL_STATE["ACTIVE"].get(gid, {}).get("cancel", True)
-            if cancelled or not os.path.exists(path) or attempt >= len(delays):
+            if _upload_cancelled(gid) or not os.path.exists(path) or attempt >= len(delays):
                 raise
             print(f"⚠️ Upload {gid} network error ({e!r}); retry in {delays[attempt]}s")
             await asyncio.sleep(delays[attempt])
+        finally:
+            if not task.done():
+                task.cancel()                # outer cancel / error: never leave a send running
     raise RuntimeError("Upload failed after retries")
 
 
-async def upload_file(app, target_chat, file_path, name, file_size, gid):
+async def _copy_to_pm(sent, pm_chat, notes):
+    """Copy the uploaded message (no re-upload) to the user's PM with the bot."""
+    for _ in range(2):
+        try:
+            await sent.copy(pm_chat)
+            return
+        except FloodWait as e:
+            await asyncio.sleep(e.value + 1)
+        except Exception as e:
+            msg = "PM copy failed - open the bot and send /start" if "PEER_ID_INVALID" in str(e) or "USER_IS_BLOCKED" in str(e) \
+                else f"PM copy failed: {e.__class__.__name__}"
+            print(f"⚠️ {msg}: {e!r}")
+            if notes is not None and msg not in notes:
+                notes.append(msg)
+            return
+
+
+async def upload_file(app, target_chat, file_path, name, file_size, gid, pm_chat=None, notes=None):
     """Upload one file (auto-split above SPLIT_SIZE). Returns (ok, error_text)."""
     async with (UPLOAD_SEMAPHORE or _NoSlot()):
         entry = GLOBAL_STATE["ACTIVE"].get(gid)
@@ -497,8 +545,10 @@ async def upload_file(app, target_chat, file_path, name, file_size, gid):
                     extra = {"duration": int(dur), "width": w, "height": h, "supports_streaming": True}
                 try:
                     cap, media = await build_caption(tpl, file_path, pname, psize, media)
-                    await _send_with_retry(app, target_chat, part, gid, offset, total,
-                                           cap, kind, thumb, extra)
+                    sent = await _send_with_retry(app, target_chat, part, gid, offset, total,
+                                                  cap, kind, thumb, extra)
+                    if pm_chat and sent is not None:
+                        await _copy_to_pm(sent, pm_chat, notes)
                 finally:
                     if auto_thumb:
                         await asyncio.to_thread(_rm_path, auto_thumb)
@@ -648,63 +698,6 @@ def _tg_tracker(app, src):
     return tracker
 
 
-def _resolve_direct_blocking(url):
-    """Run plugins/direct_link_generator on `url`.
-
-    Returns (jobs, err):  jobs = None  -> no scraper for this site, use the link as is
-                          jobs = [...] -> [{"url", "name", "header"}] resolved direct links
-                          err  = message when a scraper matched but failed
-    """
-    try:
-        from plugins.direct_link_generator import direct_link_generator
-        from plugins.dlg_helpers import DirectDownloadLinkException
-    except Exception as e:                       # missing optional deps must never break /l
-        print(f"⚠️ direct_link_generator unavailable: {e!r}")
-        return None, None
-    try:
-        res = direct_link_generator(url)
-    except DirectDownloadLinkException as e:
-        msg = str(e)
-        if "No Direct link function found" in msg:
-            return None, None
-        return None, msg.replace("ERROR:", "").strip() or "direct link failed"
-    except Exception as e:
-        return None, f"{e.__class__.__name__}: {e}"
-
-    def hdr(h):
-        if not h:
-            return []
-        return [h] if isinstance(h, str) else [x for x in h if x]
-
-    if isinstance(res, str):
-        return [{"url": res, "name": None, "header": []}], None
-    if isinstance(res, (tuple, list)) and res:
-        return [{"url": res[0], "name": res[2] if len(res) > 2 else None,
-                 "header": hdr(res[1]) if len(res) > 1 else []}], None
-    if isinstance(res, dict):
-        header = hdr(res.get("header"))
-        jobs = []
-        for c in res.get("contents") or []:
-            if c.get("url"):
-                jobs.append({"url": c["url"], "name": c.get("filename"), "header": header})
-        return (jobs or None), (None if jobs else "no files found")
-    return None, "unknown direct link result"
-
-
-async def _aria_start(url, name=None, header=None):
-    options = {
-        "dir": GLOBAL_STATE["DOWNLOAD_DIR"],
-        "max-connection-per-server": "4",
-        "min-split-size": "1M",
-        "split": "4",
-    }
-    if name:
-        options["out"] = str(name)
-    if header:
-        options["header"] = list(header)
-    return await asyncio.to_thread(ARIA2_API.add_uris, [url], options)
-
-
 async def _leech_one(app, m, url, src, extract_mode, rename_to, zip_opt, new_dash=True):
     """Start ONE leech task from a link (Aria2) or a Telegram message with a file."""
     if src is not None:
@@ -713,35 +706,21 @@ async def _leech_one(app, m, url, src, extract_mode, rename_to, zip_opt, new_das
             app, m, gid, _tg_tracker(app, src), extract_mode,
             mode_tag="#Extract | #Telegram" if extract_mode else "#Leech | #Telegram",
             rename_to=rename_to, engine=f"Telegram · Pyrogram v{_pyro_ver()}", zip_opt=zip_opt, new_dash=new_dash)
-
-    # hoster links (gofile, mediafire, hubcloud, terabox, ...) -> direct link(s) first
-    jobs = [{"url": url, "name": None, "header": []}]
-    if url.startswith(("http://", "https://")):
-        resolved, err = await asyncio.to_thread(_resolve_direct_blocking, url)
-        if err:
-            return await reply_message_async(m, f"❌ Direct link failed: {err}", parse_mode=None)
-        if resolved:
-            jobs = resolved[:MULTI_MAX]
-            if len(resolved) > 1:
-                await reply_message_async(m, f"📂 <b>{len(resolved)}</b> files found in that link"
-                                          + (f" (taking first {MULTI_MAX})" if len(resolved) > MULTI_MAX else ""),
-                                          parse_mode=enums.ParseMode.HTML)
-
-    async def one(i, job):
-        try:
-            dl = await _aria_start(job["url"], job["name"], job["header"])
-        except Exception as e:
-            return await reply_message_async(m, f"Failed to start download: {e}", parse_mode=None)
-        await _run_task(
-            app, m, dl.gid, _aria_tracker(dl), extract_mode,
-            mode_tag="#Extract | #Aria2" if extract_mode else "#Leech | #Aria2",
-            rename_to=rename_to if len(jobs) == 1 else None,
-            engine=f"Aria2 v{GLOBAL_STATE.get('ARIA_VER', '?')}",
-            zip_opt=zip_opt, new_dash=new_dash and i == 0)
-
-    if len(jobs) == 1:
-        return await one(0, jobs[0])
-    await asyncio.gather(*[one(i, j) for i, j in enumerate(jobs)])
+    try:
+        options = {
+            "dir": GLOBAL_STATE["DOWNLOAD_DIR"],
+            "max-connection-per-server": "4",
+            "min-split-size": "1M",
+            "split": "4",
+        }
+        dl = await asyncio.to_thread(ARIA2_API.add_uris, [url], options)
+    except Exception as e:
+        return await reply_message_async(m, f"Failed to start download: {e}", parse_mode=None)
+    await _run_task(
+        app, m, dl.gid, _aria_tracker(dl), extract_mode,
+        mode_tag="#Extract | #Aria2" if extract_mode else "#Leech | #Aria2",
+        rename_to=rename_to, engine=f"Aria2 v{GLOBAL_STATE.get('ARIA_VER', '?')}",
+        zip_opt=zip_opt, new_dash=new_dash)
 
 
 MULTI_MAX = 20
@@ -1322,6 +1301,9 @@ async def _after_download(app, m, gid, paths, cleanup, extract_mode, mode_tag, r
                           zip_opt=None):
     first, uid = _who(m)
     target_chat = (await us.get(uid))["dump"] or config.LEECH_DUMP or m.chat.id
+    # dump set -> files go to the dump chat AND are copied to the user's PM with the bot
+    pm_chat = uid if (config.LEECH_PM and uid and target_chat != m.chat.id and target_chat != uid) else None
+    notes = []
     cleanup = list(cleanup)
 
     # ── 1. validate downloaded files ───────────────────────────────────────
@@ -1473,7 +1455,7 @@ async def _after_download(app, m, gid, paths, cleanup, extract_mode, mode_tag, r
     # one file at a time per task (like Leechv2); other tasks upload in parallel with this one
     results = []
     for p, name, size, sub in upload_jobs:
-        results.append(await upload_file(app, target_chat, p, name, size, sub))
+        results.append(await upload_file(app, target_chat, p, name, size, sub, pm_chat, notes))
 
     # ── 5. cleanup + completion report ─────────────────────────────────────
     await _rm_paths(cleanup)
@@ -1498,6 +1480,9 @@ async def _after_download(app, m, gid, paths, cleanup, extract_mode, mode_tag, r
     ]
     if ok_count != len(results):
         lines.insert(0, "⚠️ <b>Finished with errors</b>")
+    for note in notes:
+        lines.append("")
+        lines.append(f"⚠️ {_html.escape(note)}")
     fails = [(job[1], err) for job, (ok, err) in zip(upload_jobs, results) if not ok]
     if fails:
         lines.append("")
@@ -1529,7 +1514,7 @@ async def _cancel_task(task_id, uid):
                 v["cancel"] = True
                 doomed.append(v.get("file_path"))
         await _rm_paths(doomed)
-        return f"🛑 Cancelled upload <b>{_html.escape(info['name'])}</b>.\nFiles deleted."
+        return f"🛑 Upload <b>{_html.escape(info['name'])}</b> stopped; files deleted."
 
     if info.get("kind") == "🗜️ EX":
         return f"🛑 Cancelling extraction of <b>{_html.escape(info['name'])}</b>…"
@@ -2283,7 +2268,7 @@ async def setdump_handler(app, m: Message):
         return await reply_message_async(m, f"❌ Bot can't post in `{chat_id}`: {e}\nAdd the bot as admin first.",
                                          parse_mode=enums.ParseMode.MARKDOWN)
     await us.set_dump(uid, chat_id)
-    await reply_message_async(m, f"✅ Leech dump set to `{chat_id}`. Your uploads go there.", parse_mode=enums.ParseMode.MARKDOWN)
+    await reply_message_async(m, f"✅ Leech dump set to `{chat_id}`. Uploads go there" + (" and a copy to your PM with the bot (send /start to the bot once)." if config.LEECH_PM else "."), parse_mode=enums.ParseMode.MARKDOWN)
 
 
 async def deldump_handler(_, m: Message):
