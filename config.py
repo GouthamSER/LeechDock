@@ -179,3 +179,7 @@ UPDATE_KEEP_FILES = get_env_variable("UPDATE_KEEP_FILES", "")   # e.g. "config.p
 # Telegram command menu (the "/" list) — set automatically on every start
 # =================
 SET_COMMANDS = str(get_env_variable("SET_COMMANDS", "True")).lower() in ("1", "true", "yes")
+
+# Public trackers: built-in UDP-first list + live list (ngosang/trackerslist) refreshed every 6h
+TRACKERS_LIVE = str(get_env_variable("TRACKERS_LIVE", "True")).lower() in ("1", "true", "yes")
+TRACKERS_URL = get_env_variable("TRACKERS_URL", "")   # optional: comma-separated raw .txt URLs to use instead
