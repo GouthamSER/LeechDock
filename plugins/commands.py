@@ -583,7 +583,7 @@ async def start_handler(_, m):
 
 async def help_handler(_, m):
     help_message = (
-        "⌬ <b>LDM · Command Guide</b>\n"
+        "⌬ <b>LeechDock · Command Guide</b>\n"
         "<i>Leech links, torrents and videos straight to Telegram.</i>\n"
         "\n"
         "📥 <b>Leech</b>\n"
@@ -1127,6 +1127,7 @@ def _qbit_tracker(h):
         fails = 0
         meta_since = None
         disk_checked = False
+        last_done, last_move, last_reann = -1, time.time(), 0
         while True:
             if entry["cancel"]:
                 try:
@@ -1175,6 +1176,23 @@ def _qbit_tracker(h):
                     return {"ok": False, "err": "no metadata after 10 min (dead magnet?)", "name": t.name}
             else:
                 meta_since = None
+
+            # stall watchdog: no new bytes for a while -> re-announce, then give up
+            done_now = int(t.size * t.progress)
+            now = time.time()
+            if done_now != last_done or state == "metaDL":
+                last_done, last_move = done_now, now
+            else:
+                idle = now - last_move
+                if idle > 300 and now - last_reann > 300:
+                    last_reann = now
+                    await qb.reannounce(h)
+                if config.QBIT_STALL_TIMEOUT and idle > config.QBIT_STALL_TIMEOUT:
+                    try:
+                        await qb.remove(h, True)
+                    except Exception:
+                        pass
+                    return {"ok": False, "err": f"stalled, no progress for {int(idle // 60)} min", "name": t.name}
 
             if not disk_checked and t.size > 0:
                 disk_checked = True

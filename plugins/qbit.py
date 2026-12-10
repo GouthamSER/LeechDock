@@ -50,6 +50,20 @@ LOW_RAM_PREFS = {
     "dht": True,
     "pex": True,
     "lsd": True,
+    # faster peer discovery / better swarm use
+    "announce_to_all_trackers": True,
+    "announce_to_all_tiers": True,
+    "upnp": False,                      # no router in a container, avoids log spam
+    "natpmp": False,
+    "enable_multi_connections_from_same_ip": True,
+    "bittorrent_protocol": 0,           # TCP + uTP
+    "dont_count_slow_torrents": True,   # stalled torrents must not hog the active slots
+    "slow_torrent_dl_rate_threshold": 10,
+    "slow_torrent_inactive_timer": 60,
+    "max_ratio_enabled": True,          # safety net: never seed if a remove is missed
+    "max_ratio": 0,
+    "max_ratio_act": 0,
+    "queueing_enabled": True,
 }
 
 # ───────────────────────── client ─────────────────────────
@@ -258,6 +272,15 @@ async def info(h):
 async def files(h):
     client = await get_client()
     return await client.torrents.files(h)
+
+
+async def reannounce(h):
+    """Ask all trackers for fresh peers (used when a torrent looks stalled). Best effort."""
+    try:
+        client = await get_client()
+        await client.torrents.reannounce([h])
+    except Exception:
+        pass
 
 
 async def remove(h, delete_files=True):
