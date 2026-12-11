@@ -100,7 +100,7 @@ QBIT_PASSWORD = get_env_variable("QBIT_PASSWORD", "")
 # Torrents downloading at the same time (the rest wait in the queue). Raise on a bigger box.
 QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 10))
 # Give up on a torrent that makes zero progress for this many seconds (0 = never)
-QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 1800))
+QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 0))
 
 # =================
 # Access control
