@@ -1658,14 +1658,14 @@ def _cbar(pct, cells=12):
 
 
 def _bot_stats(snap, uptime, dl_speed, ul_speed, n, page=1, pages=1):
-    """⌬ Bot Stats footer (tree style)."""
-    free_pct = snap["free"] * 100 / max(snap["total"], 1)
+    """BOT STATS footer: Page | Tasks, a rule, then paired bold-label rows."""
     return (
-        "⌬ <b><u>Bot Stats</u></b>\n"
-        f"├ <b>CPU</b> → {snap['cpu']:.1f}% | <b>F</b> → {format_size(snap['free'])} [{free_pct:.1f}%]\n"
-        f"├ <b>RAM</b> → {snap['ram']:.1f}% | <b>UP</b> → {uptime}\n"
-        f"├ <b>IN</b> → {format_size(snap['net_in'])} | <b>OUT</b> → {format_size(snap['net_out'])}\n"
-        f"└ <b>DL</b> → {format_size(dl_speed)}/s | <b>UL</b> → {format_size(ul_speed)}/s"
+        f"<b>Page:</b> {page}/{pages} | <b>Tasks:</b> {n}\n"
+        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+        f"<b>CPU:</b> {snap['cpu']:.1f}% | <b>RAM:</b> {snap['ram']:.1f}%\n"
+        f"<b>Free:</b> {format_size(snap['free'])} | <b>Uptime:</b> {uptime}\n"
+        f"<b>IN:</b> {format_size(snap['net_in'])} | <b>OUT:</b> {format_size(snap['net_out'])}\n"
+        f"<b>DL:</b> {format_size(dl_speed)}/s | <b>UL:</b> {format_size(ul_speed)}/s"
     )
 
 
@@ -1731,32 +1731,30 @@ async def render_dashboard(app, chat_id, page):
                 eta_str = "~"
             icon = {"⬇️ DL": "📥", "⬆️ UL": "📤"}.get(t["kind"], "🗜")
             elapsed = time.time() - t["root_start"]
+            mode = t["out_mode"] or t["in_mode"]
 
-            elapsed = time.time() - t["root_start"]
-            total_t = time_fmt(elapsed + (eta if eta_str != "~" else 0)) if eta_str != "~" else "~"
+            def _kv(k, v):
+                return f"<code>{k:<7}: </code>{v}"
             rows = [
                 f"<b>Task By</b> {_mention(t['user_first'], t['user_id'])}",
-                f"( <code>#ID{t['user_id']}</code> ) " + (f'<a href="tg://user?id={t["user_id"]}">[Link]</a>' if t["user_id"] else ""),
-                f"├ <code>{_cbar(pct)}</code> <b>{pct:.2f}%</b>",
-                f"├ <b>Processed</b> → {format_size(t['done'])} of {format_size(t['total'])}",
-                f"├ <b>Status</b> → {_html.escape(t['status'])}",
-                f"├ <b>Speed</b> → {format_speed(t['speed'])}",
-                f"├ <b>Time</b> → {time_fmt(elapsed)} of {total_t} ( {eta_str} )",
-                f"├ <b>Engine</b> → {_html.escape(str(t['engine']))}",
+                f"{leech_bar(pct)}  <b>{pct:.2f}%</b>",
+                _kv("Status", _html.escape(t["status"])),
+                _kv("Done", format_size(t["done"])),
+                _kv("Total", format_size(t["total"])),
+                _kv("Speed", format_speed(t["speed"])),
+                _kv("ETA", eta_str),
+                _kv("Past", time_fmt(elapsed)),
+                _kv("Engine", _html.escape(str(t["engine"]))),
+                _kv("Mode", _html.escape(mode)),
             ]
             if t["extra"]:
-                rows.append(f"├ {t['extra']}")
-            rows += [
-                f"├ <b>In Mode</b> → {_html.escape(t['in_mode'] or t['out_mode'])}",
-                f"├ <b>Out Mode</b> → {_html.escape(t['out_mode'])}",
-                f"└ <b>Stop</b> → /c_{t['gid']}",
-            ]
-            body = "\n".join(rows)
+                rows.append(t["extra"])
+            body = "<blockquote>" + "\n".join(rows) + "</blockquote>" + f"\n<b>Stop :</b> /c_{t['gid']}"
             blocks.append((idx, icon, str(t["name"]), body))
 
         # full file names; if the page would pass Telegram's 4096 limit, cut names down
         for cut in (None, 80, 50, 30):
-            msg = "".join(f"<b>{i}.</b> <i>{_html.escape(nm if cut is None else nm[:cut])}</i>\n\n{body}\n\n"
+            msg = "".join(f"{i}. {ic} <i>{_html.escape(nm if cut is None else nm[:cut])}</i>\n{body}\n\n"
                           for i, ic, nm, body in blocks)
             if len(msg) <= 3300:
                 break
