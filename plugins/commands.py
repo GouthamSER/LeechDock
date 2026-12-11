@@ -4,6 +4,7 @@ import os
 import sys
 import base64
 import types
+import urllib.parse
 import uuid
 import json
 import time
@@ -722,6 +723,22 @@ def _tg_tracker(app, src):
     return tracker
 
 
+def _rec_label(link, src=None):
+    """Short human name for a saved task (shown in the 'resuming' notice)."""
+    try:
+        if src is not None:
+            return _tg_media(src)[1] or "Telegram file"
+        if not link:
+            return "torrent file"
+        if link.startswith("magnet:"):
+            dn = urllib.parse.parse_qs(urllib.parse.urlparse(link).query).get("dn")
+            return dn[0] if dn else "magnet " + (qb.magnet_hash(link) or "")[:10]
+        path = urllib.parse.unquote(urllib.parse.urlparse(link).path)
+        return os.path.basename(path) or link
+    except Exception:
+        return str(link or "task")[:60]
+
+
 def _new_rec(m, kind, extract_mode, rename_to, zip_opt, **kw):
     first, uid = _who(m)
     tb = kw.get("torrent_b64")
@@ -741,7 +758,7 @@ async def _leech_one(app, m, url, src, extract_mode, rename_to, zip_opt, new_das
     """Start ONE leech task from a link (Aria2) or a Telegram message with a file."""
     if rec is None:
         rec = _new_rec(m, "tg" if src is not None else "url", extract_mode, rename_to, zip_opt,
-                       link=url, src_chat=src.chat.id if src is not None else None,
+                       link=url, label=_rec_label(url, src), src_chat=src.chat.id if src is not None else None,
                        src_id=src.id if src is not None else None)
     if src is not None:
         gid = f"tg{src.id}{int(time.time() * 1000) % 10**6:x}"
@@ -915,7 +932,8 @@ async def _aria_torrent_one(app, m, magnet_uri, torrent_path, extract_mode, rena
                 tb = base64.b64encode(await asyncio.to_thread(Path(torrent_path).read_bytes)).decode()
             except Exception:
                 tb = None
-        rec = _new_rec(m, "aria", extract_mode, rename_to, zip_opt, link=magnet_uri, torrent_b64=tb)
+        rec = _new_rec(m, "aria", extract_mode, rename_to, zip_opt, link=magnet_uri, torrent_b64=tb,
+                       label=_rec_label(magnet_uri))
     options = {
         "dir": GLOBAL_STATE["DOWNLOAD_DIR"],
         "max-connection-per-server": "4",
@@ -954,7 +972,7 @@ async def _aria_torrent_one(app, m, magnet_uri, torrent_path, extract_mode, rena
 async def _qb_one(app, m, source, torrent_bytes, extract_mode, rename_to, zip_opt, new_dash=True, rec=None):
     """Start ONE qBittorrent task from a magnet / .torrent URL (source) or raw .torrent bytes."""
     if rec is None:
-        rec = _new_rec(m, "qb", extract_mode, rename_to, zip_opt, link=source,
+        rec = _new_rec(m, "qb", extract_mode, rename_to, zip_opt, link=source, label=_rec_label(source),
                        torrent_b64=base64.b64encode(torrent_bytes).decode() if torrent_bytes else None)
     if torrent_bytes is not None and qb.torrent_hash(torrent_bytes) is None:
         return await reply_message_async(m, "❌ That file is not a valid .torrent.", parse_mode=None)
@@ -3167,17 +3185,28 @@ async def resume_tasks(app):
             await taskstore.add(r)                             # persist the new try count first
     for r in gave_up:
         await taskstore.remove(r["id"])
-    by_chat = {}
+    # tell every affected user: mention in the chat they started it in + a PM copy
+    by_user = {}
     for r in todo:
-        by_chat.setdefault(r["chat_id"], []).append(r)
-    for chat_id, rs in by_chat.items():
+        by_user.setdefault((r["chat_id"], r.get("uid", 0), r.get("first", "User")), []).append(r)
+    for (chat_id, uid, first), rs in by_user.items():
+        lines = "\n".join(f"{i}. <code>{_html.escape(str(r.get('label') or r['kind'])[:60])}</code>"
+                          f"{' · try ' + str(r['tries']) if r['tries'] > 1 else ''}"
+                          for i, r in enumerate(rs[:10], 1))
+        more = f"\n… and {len(rs) - 10} more" if len(rs) > 10 else ""
+        text = (f"♻️ <b>Bot restarted</b> — {_mention(first, uid)}, your <b>{len(rs)}</b> interrupted "
+                f"task(s) are being restarted:\n{lines}{more}\n"
+                "<i>Partial files continue if still on disk, otherwise the task starts over.</i>")
         try:
-            await app.send_message(
-                chat_id, f"♻️ <b>Bot restarted</b> — resuming <b>{len(rs)}</b> interrupted task(s)…\n"
-                         "<i>Partial files are continued if they are still on disk, otherwise the task starts over.</i>",
-                parse_mode=enums.ParseMode.HTML)
-        except Exception:
-            pass
+            await app.send_message(chat_id, text, parse_mode=enums.ParseMode.HTML)
+        except Exception as e:
+            print(f"⚠️ resume notice to chat {chat_id} failed: {e!r}")
+        if uid and uid != chat_id:                                   # started in a group -> PM too
+            try:
+                await app.send_message(uid, text.replace(f"{_mention(first, uid)}, your", "your"),
+                                       parse_mode=enums.ParseMode.HTML)
+            except Exception:
+                pass                                                 # user never opened the bot / blocked it
     for r in gave_up:
         try:
             await app.send_message(r["chat_id"], f"⚠️ Gave up on a task after {config.RESUME_MAX_TRIES} restarts "
