@@ -97,6 +97,8 @@ QBIT_HOST     = get_env_variable("QBIT_HOST", "127.0.0.1")
 QBIT_PORT     = int(get_env_variable("QBIT_PORT", 8090))
 QBIT_USERNAME = get_env_variable("QBIT_USERNAME", "")   # empty = localhost auth bypass (start.sh default)
 QBIT_PASSWORD = get_env_variable("QBIT_PASSWORD", "")
+# Torrents downloading at the same time (the rest wait in the queue). Raise on a bigger box.
+QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 10))
 # Give up on a torrent that makes zero progress for this many seconds (0 = never)
 QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 1800))
 
