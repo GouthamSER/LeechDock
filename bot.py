@@ -66,6 +66,14 @@ ENGINE_NAME  = config.ENGINE_NAME
 
 # ================= CLEANUP =================
 def cleanup():
+    try:
+        from plugins import taskstore
+        if taskstore.has_pending():          # interrupted tasks to resume: keep their partial files
+            print("♻️ Interrupted tasks found - keeping partial downloads for resume")
+            os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+            return
+    except Exception as e:
+        print(f"⚠️ resume check failed, wiping downloads: {e!r}")
     if os.path.exists(DOWNLOAD_DIR):
         shutil.rmtree(DOWNLOAD_DIR)
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)

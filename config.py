@@ -97,10 +97,13 @@ QBIT_HOST     = get_env_variable("QBIT_HOST", "127.0.0.1")
 QBIT_PORT     = int(get_env_variable("QBIT_PORT", 8090))
 QBIT_USERNAME = get_env_variable("QBIT_USERNAME", "")   # empty = localhost auth bypass (start.sh default)
 QBIT_PASSWORD = get_env_variable("QBIT_PASSWORD", "")
+# Resume interrupted tasks (crash / OOM / redeploy / /restart) when the bot starts again
+RESUME_TASKS = get_env_variable("RESUME_TASKS", "True").strip().lower() in ("1", "true", "yes", "on")
+RESUME_MAX_TRIES = int(get_env_variable("RESUME_MAX_TRIES", 3))    # give up after this many restarts of one task
 # Torrents downloading at the same time (the rest wait in the queue). Raise on a bigger box.
 QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 10))
 # Give up on a torrent that makes zero progress for this many seconds (0 = never)
-QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 0))
+QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 1800))
 
 # =================
 # Access control
@@ -126,11 +129,11 @@ AUTH_CHATS = _id_list("AUTH_CHATS")
 # Parallel Telegram uploads
 # Max files uploading at once across ALL tasks. 0 = no cap (Leechv2 style: each task uploads its
 # files one by one, tasks run in parallel and share the bandwidth).
-MAX_UPLOADS = int(get_env_variable("MAX_UPLOADS", 2))
+MAX_UPLOADS = int(get_env_variable("MAX_UPLOADS", 0))
 # Telegram files downloaded at once (reply-to-file leech, /l -i N). Lower = fewer FLOOD_WAITs.
 MAX_TG_DOWNLOADS = max(1, int(get_env_variable("MAX_TG_DOWNLOADS", 2) or 2))
 # Parallel file-part streams per upload inside the Telegram client (1 = safest vs FLOOD_WAIT)
-MAX_TRANSMISSIONS = max(1, int(get_env_variable("MAX_TRANSMISSIONS", 2) or 1))   # 0 = Semaphore(0) = uploads hang forever
+MAX_TRANSMISSIONS = max(1, int(get_env_variable("MAX_TRANSMISSIONS", 1) or 1))   # 0 = Semaphore(0) = uploads hang forever
 # Files bigger than this are split into .001 .002 ... parts (bytes).
 # Default 1.95GiB (safe for the 2GB bot limit). Premium uploader: 3.9GiB. 0 = never split.
 SPLIT_SIZE = int(get_env_variable("SPLIT_SIZE", int(1.95 * 1024**3)))

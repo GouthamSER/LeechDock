@@ -16,7 +16,14 @@ pkill -9 -f qbittorrent-nox 2>/dev/null || true
 command -v fuser >/dev/null && fuser -k 6800/tcp 6801/tcp 8090/tcp || true
 sleep 2
 
-rm -rf downloads aria2.log aria2.session
+rm -f aria2.log aria2.session
+# interrupted tasks in .tasks.json (crash / OOM / restart)? keep their partial files so they resume
+if [ "${RESUME_TASKS:-True}" != "False" ] && [ "${RESUME_TASKS:-True}" != "0" ] && [ -s .tasks.json ] \
+   && [ "$(tr -d ' \n' < .tasks.json)" != "{}" ]; then
+  echo "♻️ Interrupted tasks found - keeping downloads/ for resume"
+else
+  rm -rf downloads
+fi
 mkdir -p downloads
 
 ARIA2_SECRET=${ARIA2_SECRET:-gjxdml}
