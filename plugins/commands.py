@@ -2,6 +2,9 @@
 
 import os
 import sys
+import base64
+import types
+import uuid
 import json
 import time
 import asyncio
@@ -18,6 +21,7 @@ import shutil
 from pathlib import Path
 import config
 from plugins import qbit as qb
+from plugins import taskstore
 from plugins import trackers
 from plugins import usersettings as us
 from plugins import ytdl
@@ -718,20 +722,41 @@ def _tg_tracker(app, src):
     return tracker
 
 
-async def _leech_one(app, m, url, src, extract_mode, rename_to, zip_opt, new_dash=True):
+def _new_rec(m, kind, extract_mode, rename_to, zip_opt, **kw):
+    first, uid = _who(m)
+    tb = kw.get("torrent_b64")
+    if tb:                                    # keep Mongo small: the info-hash is enough for a big .torrent
+        try:
+            h = qb.torrent_hash(base64.b64decode(tb))
+        except Exception:
+            h = None
+        kw["hash"] = h
+        if len(tb) > 300_000 and h:
+            kw["torrent_b64"], kw["link"] = None, f"magnet:?xt=urn:btih:{h}"
+    return {"id": uuid.uuid4().hex[:12], "kind": kind, "chat_id": m.chat.id, "msg_id": m.id, "uid": uid,
+            "first": first, "extract": bool(extract_mode), "rename": rename_to, "zip": zip_opt, **kw}
+
+
+async def _leech_one(app, m, url, src, extract_mode, rename_to, zip_opt, new_dash=True, rec=None):
     """Start ONE leech task from a link (Aria2) or a Telegram message with a file."""
+    if rec is None:
+        rec = _new_rec(m, "tg" if src is not None else "url", extract_mode, rename_to, zip_opt,
+                       link=url, src_chat=src.chat.id if src is not None else None,
+                       src_id=src.id if src is not None else None)
     if src is not None:
         gid = f"tg{src.id}{int(time.time() * 1000) % 10**6:x}"
         return await _run_task(
             app, m, gid, _tg_tracker(app, src), extract_mode,
             mode_tag="#Extract | #Telegram" if extract_mode else "#Leech | #Telegram",
-            rename_to=rename_to, engine=f"Telegram · Pyrogram v{_pyro_ver()}", zip_opt=zip_opt, new_dash=new_dash)
+            rename_to=rename_to, engine=f"Telegram · Pyrogram v{_pyro_ver()}", zip_opt=zip_opt, new_dash=new_dash,
+            rec=rec)
     try:
         options = {
             "dir": GLOBAL_STATE["DOWNLOAD_DIR"],
             "max-connection-per-server": "4",
             "min-split-size": "1M",
             "split": "4",
+            "continue": "true",          # resume a partial file after a crash / restart
         }
         dl = await asyncio.to_thread(ARIA2_API.add_uris, [url], options)
     except Exception as e:
@@ -740,7 +765,7 @@ async def _leech_one(app, m, url, src, extract_mode, rename_to, zip_opt, new_das
         app, m, dl.gid, _aria_tracker(dl), extract_mode,
         mode_tag="#Extract | #Aria2" if extract_mode else "#Leech | #Aria2",
         rename_to=rename_to, engine=f"Aria2 v{GLOBAL_STATE.get('ARIA_VER', '?')}",
-        zip_opt=zip_opt, new_dash=new_dash)
+        zip_opt=zip_opt, new_dash=new_dash, rec=rec)
 
 
 MULTI_MAX = 20
@@ -878,6 +903,19 @@ async def ql_handler(app, m: Message):
         return await reply_message_async(m, "❌ Not a valid magnet link (must start with `magnet:`).",
                                          parse_mode=enums.ParseMode.MARKDOWN)
 
+    await _aria_torrent_one(app, m, magnet_uri, torrent_path, extract_mode, rename_to, zip_opt)
+
+
+async def _aria_torrent_one(app, m, magnet_uri, torrent_path, extract_mode, rename_to, zip_opt, rec=None):
+    """Aria2 magnet / .torrent task (shared by /aria and the resume-after-restart path)."""
+    if rec is None:
+        tb = None
+        if torrent_path:
+            try:
+                tb = base64.b64encode(await asyncio.to_thread(Path(torrent_path).read_bytes)).decode()
+            except Exception:
+                tb = None
+        rec = _new_rec(m, "aria", extract_mode, rename_to, zip_opt, link=magnet_uri, torrent_b64=tb)
     options = {
         "dir": GLOBAL_STATE["DOWNLOAD_DIR"],
         "max-connection-per-server": "4",
@@ -890,6 +928,8 @@ async def ql_handler(app, m: Message):
         "enable-peer-exchange": "true",
         "bt-max-peers": "200",
         "bt-request-peer-speed-limit": "50M",
+        "continue": "true",
+        "check-integrity": "true",       # verify what is already on disk, then continue
     }
     try:
         if torrent_path:
@@ -905,14 +945,17 @@ async def ql_handler(app, m: Message):
         app, m, dl.gid, _aria_tracker(dl, extra_cleanup=[torrent_path] if torrent_path else []),
         extract_mode,
         mode_tag="#Extract | #Torrent" if extract_mode else "#Leech | #Magnet",
-        rename_to=rename_to, engine=f"Aria2 v{GLOBAL_STATE.get('ARIA_VER', '?')}", zip_opt=zip_opt
+        rename_to=rename_to, engine=f"Aria2 v{GLOBAL_STATE.get('ARIA_VER', '?')}", zip_opt=zip_opt, rec=rec
     )
 
 
 # ----- qBittorrent: /qb -----
 
-async def _qb_one(app, m, source, torrent_bytes, extract_mode, rename_to, zip_opt, new_dash=True):
+async def _qb_one(app, m, source, torrent_bytes, extract_mode, rename_to, zip_opt, new_dash=True, rec=None):
     """Start ONE qBittorrent task from a magnet / .torrent URL (source) or raw .torrent bytes."""
+    if rec is None:
+        rec = _new_rec(m, "qb", extract_mode, rename_to, zip_opt, link=source,
+                       torrent_b64=base64.b64encode(torrent_bytes).decode() if torrent_bytes else None)
     if torrent_bytes is not None and qb.torrent_hash(torrent_bytes) is None:
         return await reply_message_async(m, "❌ That file is not a valid .torrent.", parse_mode=None)
 
@@ -933,7 +976,7 @@ async def _qb_one(app, m, source, torrent_bytes, extract_mode, rename_to, zip_op
         app, m, gid, _qbit_tracker(h), extract_mode,
         mode_tag="#Extract | #qBit" if extract_mode else "#Leech | #qBit",
         rename_to=rename_to, engine=f"qBittorrent v{qb.version()}", extra_state={"engine_id": "qbit", "hash": h},
-        zip_opt=zip_opt, new_dash=new_dash
+        zip_opt=zip_opt, new_dash=new_dash, rec=rec
     )
 
 
@@ -1223,7 +1266,30 @@ def _qbit_tracker(h):
 
 
 async def _run_task(app, m, gid, tracker, extract_mode, mode_tag, rename_to, engine, extra_state=None,
-                    zip_opt=None, new_dash=True):
+                    zip_opt=None, new_dash=True, rec=None):
+    """Runs one task. `rec` (taskstore record) is kept while it runs, so a crash / OOM / restart
+    leaves it behind and the bot resumes it on the next start."""
+    if rec:
+        try:
+            await taskstore.add(rec)
+        except Exception as e:
+            print(f"⚠️ taskstore add failed: {e!r}")
+    try:
+        await _run_task_inner(app, m, gid, tracker, extract_mode, mode_tag, rename_to, engine, extra_state,
+                              zip_opt, new_dash)
+    except asyncio.CancelledError:
+        raise                                   # bot is shutting down: keep the record -> resumes next start
+    except Exception as e:
+        print(f"❌ task crashed: {e!r}")
+    if rec:                                     # finished (done / failed / cancelled): forget it
+        try:
+            await taskstore.remove(rec["id"])
+        except Exception as e:
+            print(f"⚠️ taskstore remove failed: {e!r}")
+
+
+async def _run_task_inner(app, m, gid, tracker, extract_mode, mode_tag, rename_to, engine, extra_state=None,
+                          zip_opt=None, new_dash=True):
     GLOBAL_STATE["DOWNLOAD_COUNTER"] += 1
     start_time = time.time()
     first, uid = _who(m)
@@ -1695,6 +1761,30 @@ async def _get_system_stats(app):
             f"{s['free'] * 100 / max(s['total'], 1):.0f}", time_fmt(time.time() - BOT_START))
 
 
+def _render_overview(chat_id):
+    """☰ Tasks Overview: counts per stage + total speeds (opened with the 📜 TStats button)."""
+    tasks = _dashboard_tasks(chat_id)
+    cnt = lambda k: sum(1 for t in tasks if t["kind"] == k)
+    dl = sum(t["speed"] for t in tasks if t["kind"] == "⬇️ DL")
+    ul = sum(t["speed"] for t in tasks if t["kind"] == "⬆️ UL")
+    zips = cnt("🗜️ ZIP")
+    ffm = sum(1 for t in tasks if "ffmpeg" in str(t["engine"]).lower())
+    cap = getattr(config, "MAX_TASKS", 0)
+    avail = "∞" if not cap else max(cap - len(tasks), 0)
+    text = (
+        "☰ <b>Tasks Overview :</b>\n\n"
+        f"┌ <b>Download:</b> {cnt('⬇️ DL')} | <b>Upload:</b> {cnt('⬆️ UL')}\n"
+        f"├ <b>Archive:</b> {zips} | <b>Extract:</b> {cnt('🗜️ EX')}\n"
+        f"├ <b>Split:</b> 0 | <b>FFmpeg:</b> {ffm}\n"
+        f"├ <b>Tasks:</b> {len(tasks)} | <b>Avail:</b> {avail}\n"
+        "│\n"
+        f"├ <b>Total Download Speed:</b> {format_speed(dl)}\n"
+        f"└ <b>Total Upload Speed:</b> {format_speed(ul)}"
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="dash_back")]])
+    return text, kb
+
+
 async def render_dashboard(app, chat_id, page):
     """Leechv2 (NEO-WZML) status layout: ⬢⬡ bar, Process/Processed/Status/Speed/Time/Engine/
     In-Out Mode/User/ID/Stop tree, footer with CPU/RAM/FREE, IN/OUT, DL/UL/UP, ☰ ♻️ buttons."""
@@ -1819,6 +1909,13 @@ async def _dashboard_loop(app, chat_id, gen):
         if not entry or not entry.get("running") or entry.get("gen") != gen:
             return
         try:
+            if entry.get("view") == "ov":          # Tasks Overview is open: keep IT fresh, never close the dashboard
+                text, keyboard = _render_overview(chat_id)
+                if text != entry.get("last"):
+                    entry["last"] = text
+                    await edit_message_async(entry["msg"], text, parse_mode=enums.ParseMode.HTML, reply_markup=keyboard)
+                await asyncio.sleep(DASH_REFRESH_INTERVAL)
+                continue
             text, keyboard, page = await render_dashboard(app, chat_id, entry["page"])
             entry["page"] = page
             idle = idle + 1 if not _dashboard_tasks(chat_id) else 0
@@ -1854,13 +1951,10 @@ async def dashboard_callback_handler(app, cq: CallbackQuery):
             pass
         return await cq.answer("Closed.")
 
-    if cq.data == "dash_tstats":
-        text, kb = await _stats_main()
-        try:
-            await cq.message.reply(text, parse_mode=enums.ParseMode.HTML, reply_markup=kb, quote=False)
-        except Exception as e:
-            print(f"⚠️ TStats send failed: {e!r}")
-        return await cq.answer()
+    if cq.data == "dash_tstats":                 # 📜 TStats -> Tasks Overview page (Back returns)
+        entry["view"] = "ov"
+    elif cq.data == "dash_back":
+        entry["view"] = None
 
     if cq.data == "dash_ov":   # ☰ overview popup
         tasks = _dashboard_tasks(chat_id)
@@ -1876,8 +1970,12 @@ async def dashboard_callback_handler(app, cq: CallbackQuery):
     elif cq.data == "dash_next":
         entry["page"] += 1
 
-    text, keyboard, page = await render_dashboard(app, chat_id, entry["page"])
-    entry["page"] = page
+    if entry.get("view") == "ov":
+        text, keyboard = _render_overview(chat_id)
+    else:
+        text, keyboard, page = await render_dashboard(app, chat_id, entry["page"])
+        entry["page"] = page
+    entry["last"] = text
     try:
         await cq.edit_message_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=keyboard)
         await cq.answer()
@@ -2978,6 +3076,121 @@ async def on_startup(app):
             print(f"⚠️ restart notice failed: {e}")
         finally:
             _rm_path(RESTART_FILE)
+
+    # 3) tasks that were running when the bot crashed / was OOM-killed / restarted
+    asyncio.create_task(resume_tasks(app))
+
+
+# ================= RESUME AFTER CRASH / OOM / RESTART =================
+
+class _ShimMsg:
+    """Stand-in for the original command message when Telegram will not give it back."""
+    def __init__(self, app, chat_id, msg_id, uid, first):
+        self._app = app
+        self.id = msg_id
+        self.chat = types.SimpleNamespace(id=chat_id, type=None)
+        self.from_user = types.SimpleNamespace(id=uid, first_name=first) if uid else None
+        self.sender_chat = None
+
+    async def reply(self, text, parse_mode=None, reply_markup=None, **kw):
+        return await self._app.send_message(self.chat.id, text, parse_mode=parse_mode, reply_markup=reply_markup)
+
+
+async def _resume_one(app, rec, i, first_in_chat):
+    await asyncio.sleep(i * 2.5)                              # stagger: aria2 / qBit / Telegram are not hammered
+    try:
+        m = None
+        try:
+            m = await app.get_messages(rec["chat_id"], rec["msg_id"])
+            if not m or getattr(m, "empty", False) or not getattr(m, "from_user", None):
+                m = None
+        except Exception:
+            m = None
+        if m is None:
+            m = _ShimMsg(app, rec["chat_id"], rec["msg_id"], rec.get("uid", 0), rec.get("first", "User"))
+        kind, ex, rn, zp = rec["kind"], rec.get("extract"), rec.get("rename"), rec.get("zip")
+        if kind == "url":
+            await _leech_one(app, m, rec["link"], None, ex, rn, zp, new_dash=first_in_chat, rec=rec)
+        elif kind == "tg":
+            src = await app.get_messages(rec["src_chat"], rec["src_id"])
+            if not src or getattr(src, "empty", False):
+                raise RuntimeError("the original Telegram file message is gone")
+            await _leech_one(app, m, None, src, ex, rn, zp, new_dash=first_in_chat, rec=rec)
+        elif kind == "qb":
+            data = base64.b64decode(rec["torrent_b64"]) if rec.get("torrent_b64") else None
+            await _qb_one(app, m, rec.get("link"), data, ex, rn, zp, new_dash=first_in_chat, rec=rec)
+        elif kind == "aria":
+            tpath = None
+            if rec.get("torrent_b64"):
+                tpath = os.path.join(GLOBAL_STATE["DOWNLOAD_DIR"], f"tor_resume_{rec['id']}.torrent")
+                os.makedirs(os.path.dirname(tpath), exist_ok=True)
+                await asyncio.to_thread(Path(tpath).write_bytes, base64.b64decode(rec["torrent_b64"]))
+            await _aria_torrent_one(app, m, rec.get("link"), tpath, ex, rn, zp, rec=rec)
+        else:
+            raise RuntimeError(f"unknown task kind {kind}")
+        await taskstore.remove(rec["id"])          # call returned = task over (even an early failure): no ghost
+    except Exception as e:
+        print(f"❌ resume of {rec.get('id')} failed: {e!r}")
+        await taskstore.remove(rec["id"])
+        try:
+            await app.send_message(rec["chat_id"], f"❌ Could not resume a task after the restart: {e}")
+        except Exception:
+            pass
+
+
+async def resume_tasks(app):
+    """Re-start every task that was running when the bot died. Called once after startup."""
+    if not config.RESUME_TASKS:
+        return
+    try:
+        recs = await taskstore.load()
+    except Exception as e:
+        print(f"⚠️ resume: could not read the task store: {e!r}")
+        return
+    if not recs:
+        return
+    # engines (aria2 / qBit) come up just before the bot; give them a moment
+    for _ in range(20):
+        try:
+            await asyncio.to_thread(ARIA2_API.get_global_options)
+            break
+        except Exception:
+            await asyncio.sleep(1.5)
+
+    todo, gave_up = [], []
+    for r in recs:
+        r["tries"] = int(r.get("tries", 0)) + 1
+        if r["tries"] > config.RESUME_MAX_TRIES:
+            gave_up.append(r)                                  # keeps crashing the bot: stop retrying it
+        else:
+            todo.append(r)
+            await taskstore.add(r)                             # persist the new try count first
+    for r in gave_up:
+        await taskstore.remove(r["id"])
+    by_chat = {}
+    for r in todo:
+        by_chat.setdefault(r["chat_id"], []).append(r)
+    for chat_id, rs in by_chat.items():
+        try:
+            await app.send_message(
+                chat_id, f"♻️ <b>Bot restarted</b> — resuming <b>{len(rs)}</b> interrupted task(s)…\n"
+                         "<i>Partial files are continued if they are still on disk, otherwise the task starts over.</i>",
+                parse_mode=enums.ParseMode.HTML)
+        except Exception:
+            pass
+    for r in gave_up:
+        try:
+            await app.send_message(r["chat_id"], f"⚠️ Gave up on a task after {config.RESUME_MAX_TRIES} restarts "
+                                                 f"(it keeps crashing the bot): <code>{_html.escape(str(r.get('link') or r['kind'])[:120])}</code>",
+                                   parse_mode=enums.ParseMode.HTML)
+        except Exception:
+            pass
+    seen = set()
+    for i, r in enumerate(todo):
+        first = r["chat_id"] not in seen
+        seen.add(r["chat_id"])
+        asyncio.create_task(_resume_one(app, r, i, first))
+    print(f"♻️ Resuming {len(todo)} interrupted task(s), gave up on {len(gave_up)}")
 
 
 # ================= REGISTRATION =================
