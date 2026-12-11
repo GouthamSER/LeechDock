@@ -103,7 +103,7 @@ RESUME_MAX_TRIES = int(get_env_variable("RESUME_MAX_TRIES", 3))    # give up aft
 # Torrents downloading at the same time (the rest wait in the queue). Raise on a bigger box.
 QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 10))
 # Give up on a torrent that makes zero progress for this many seconds (0 = never)
-QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 1800))
+QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 0))
 
 # =================
 # Access control
@@ -133,7 +133,7 @@ MAX_UPLOADS = int(get_env_variable("MAX_UPLOADS", 0))
 # Telegram files downloaded at once (reply-to-file leech, /l -i N). Lower = fewer FLOOD_WAITs.
 MAX_TG_DOWNLOADS = max(1, int(get_env_variable("MAX_TG_DOWNLOADS", 2) or 2))
 # Parallel file-part streams per upload inside the Telegram client (1 = safest vs FLOOD_WAIT)
-MAX_TRANSMISSIONS = max(1, int(get_env_variable("MAX_TRANSMISSIONS", 1) or 1))   # 0 = Semaphore(0) = uploads hang forever
+MAX_TRANSMISSIONS = max(1, int(get_env_variable("MAX_TRANSMISSIONS", 2) or 2))   # 0 = Semaphore(0) = uploads hang forever
 # Files bigger than this are split into .001 .002 ... parts (bytes).
 # Default 1.95GiB (safe for the 2GB bot limit). Premium uploader: 3.9GiB. 0 = never split.
 SPLIT_SIZE = int(get_env_variable("SPLIT_SIZE", int(1.95 * 1024**3)))
