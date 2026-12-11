@@ -8,7 +8,7 @@ import asyncio
 import html as _html
 
 # NOTE: We need InlineKeyboardMarkup and InlineKeyboardButton for /status
-from pyrogram import filters, enums
+from pyrogram import filters, enums, StopPropagation
 from pyrogram.types import (Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand,
                             BotCommandScopeDefault, BotCommandScopeAllPrivateChats,
                             BotCommandScopeAllGroupChats, BotCommandScopeAllChatAdministrators)
@@ -1180,7 +1180,11 @@ def _qbit_tracker(h):
             # stall watchdog: no new bytes for a while -> re-announce, then give up
             done_now = int(t.size * t.progress)
             now = time.time()
-            if done_now != last_done or state == "metaDL":
+            # waiting in qBit's queue (or checking/allocating) is NOT a stall: only the
+            # time spent actually trying to download counts
+            waiting = state in ("queuedDL", "checkingDL", "checkingResumeData", "allocating", "moving",
+                                "pausedDL", "stoppedDL", "queuedUP", "checkingUP")
+            if done_now != last_done or state == "metaDL" or waiting:
                 last_done, last_move = done_now, now
             else:
                 idle = now - last_move
@@ -1326,9 +1330,10 @@ def _pack_archive(paths, out_path, password, entry):
 async def _after_download(app, m, gid, paths, cleanup, extract_mode, mode_tag, rename_to, dl_name, start_time,
                           zip_opt=None):
     first, uid = _who(m)
-    target_chat = (await us.get(uid))["dump"] or config.LEECH_DUMP or m.chat.id
+    uprefs = await us.get(uid)
+    target_chat = uprefs["dump"] or config.LEECH_DUMP or m.chat.id
     # dump set -> files go to the dump chat AND are copied to the user's PM with the bot
-    pm_chat = uid if (config.LEECH_PM and uid and target_chat != m.chat.id and target_chat != uid) else None
+    pm_chat = uid if (us.pm_enabled(uprefs) and uid and target_chat != m.chat.id and target_chat != uid) else None
     notes = []
     cleanup = list(cleanup)
 
@@ -2385,54 +2390,141 @@ def _cookie_status(prefs):
     mine = bool(prefs.get("cookie"))
     dflt = us.default_cookie_exists()
     if mine and not prefs.get("use_default_cookie"):
-        return "🍪 personal ✅ (in use)" + (" · default available" if dflt else "")
+        return "🍪 personal (in use)" + (" · default available" if dflt else "")
     if dflt:
-        return "🍪 default ✅ (in use)" + (" · personal saved" if mine else "")
-    return "❌ none"
+        return "🍪 default (in use)" + (" · personal saved" if mine else "")
+    return "none"
 
 
-def _settings_view(prefs):
-    mode = prefs["mode"]
-    text = (
-        "⚙️ <b>Upload Settings</b>\n"
-        f"┠ Upload as: <b>{'🎬 Video' if mode == 'video' else '📄 Document'}</b>\n"
-        f"┠ Thumbnail: <b>{'✅ set' if prefs['thumb'] else '❌ none (auto from video)'}</b>\n"
-        f"┠ Leech dump: <b>{('<code>%s</code>' % prefs['dump']) if prefs['dump'] else ('<code>%s</code> (global)' % config.LEECH_DUMP if config.LEECH_DUMP else '❌ none (same chat)')}</b>\n"
-        f"┠ Prefix: <code>{_html.escape(prefs.get('prefix') or config.LEECH_PREFIX or 'none')}</code>\n"
-        f"┠ Suffix: <code>{_html.escape(prefs.get('suffix') or config.LEECH_SUFFIX or 'none')}</code>\n"
-        f"┠ Name Swap: <code>{_html.escape(prefs.get('name_swap') or config.LEECH_NAME_SWAP or 'none')}</code>\n"
-        f"┠ Caption: <b>{'✅ custom' if prefs.get('caption') else 'default'}</b>\n"
-        f"┠ yt-dlp cookies: <b>{_cookie_status(prefs)}</b>\n"
-        f"┖ Saved in: <b>{us.backend()}</b>\n\n"
-        "Thumb: reply to a photo with /setthumb\n"
-        "Dump: /setdump &lt;chat_id&gt; (or /setdump here inside the group/channel)\n"
-        "Names: /setswap  /setprefix  /setsuffix  /setcaption\n"
-        "Cookies: reply to a cookies.txt with /setcookies"
-    )
-    rows = [[
-        InlineKeyboardButton(("✅ " if mode == "doc" else "") + "📄 Document", callback_data="us_doc"),
-        InlineKeyboardButton(("✅ " if mode == "video" else "") + "🎬 Video", callback_data="us_vid"),
-    ]]
-    if prefs["thumb"]:
-        rows.append([InlineKeyboardButton("🖼 View thumb", callback_data="us_view"),
-                     InlineKeyboardButton("🗑 Delete thumb", callback_data="us_del")])
+_RULES = {"name_swap": "Name Swap", "prefix": "Prefix", "suffix": "Suffix"}
+_US_PENDING = {}          # (chat_id, uid) -> {"key", "msg", "ts"}   waiting for the user's next message
+_US_PENDING_TTL = 120
+
+
+def _onoff(flag):
+    return "✅ On" if flag else "❌ Off"
+
+
+def _rule_state(prefs, key):
+    """(enabled, shown value)"""
+    cfg = {"name_swap": config.LEECH_NAME_SWAP, "prefix": config.LEECH_PREFIX, "suffix": config.LEECH_SUFFIX}[key]
+    val = prefs.get(key) or cfg or ""
+    return (bool(val) and not us.rule_off(prefs, key)), val
+
+
+def _dump_text(prefs):
     if prefs["dump"]:
-        rows.append([InlineKeyboardButton("🗑 Clear dump", callback_data="us_deldump")])
-    if prefs.get("cookie"):
-        use = "Use default 🍪" if not prefs.get("use_default_cookie") and us.default_cookie_exists() else "Use mine 🍪"
-        row = [InlineKeyboardButton("🗑 Delete my cookies", callback_data="us_ckdel")]
-        if us.default_cookie_exists():
-            row.insert(0, InlineKeyboardButton(use, callback_data="us_cktoggle"))
-        rows.append(row)
-    rows.append([InlineKeyboardButton("❌ Close", callback_data="us_close")])
+        return f"<code>{prefs['dump']}</code>"
+    if config.LEECH_DUMP:
+        return f"<code>{config.LEECH_DUMP}</code> (global)"
+    return "❌ none (same chat)"
+
+
+def _settings_view(prefs, name="You"):
+    mode = prefs["mode"]
+    swap_on, swap_v = _rule_state(prefs, "name_swap")
+    pre_on, pre_v = _rule_state(prefs, "prefix")
+    suf_on, suf_v = _rule_state(prefs, "suffix")
+
+    def rule(on, v):
+        if not v:
+            return "none"
+        return f"{_onoff(on)} · <code>{_html.escape(v[:40])}</code>"
+    text = (
+        f"⌬ <b>User Settings</b> — {_html.escape(str(name))}\n\n"
+        f"┌ <b>Upload As</b> → {'🎬 Video' if mode == 'video' else '📄 Document'}\n"
+        f"├ <b>PM Copy</b> → {_onoff(us.pm_enabled(prefs))}\n"
+        f"├ <b>Thumbnail</b> → {'✅ Set' if prefs['thumb'] else '❌ none (auto from video)'}\n"
+        f"├ <b>Leech Dump</b> → {_dump_text(prefs)}\n"
+        f"├ <b>Name Swap</b> → {rule(swap_on, swap_v)}\n"
+        f"├ <b>Prefix</b> → {rule(pre_on, pre_v)}\n"
+        f"├ <b>Suffix</b> → {rule(suf_on, suf_v)}\n"
+        f"├ <b>Caption</b> → {'✅ custom' if prefs.get('caption') else 'default'}\n"
+        f"├ <b>Cookies</b> → {_cookie_status(prefs)}\n"
+        f"└ <b>Saved In</b> → {us.backend()}"
+    )
+    B = InlineKeyboardButton
+    rows = [
+        [B(f"{'🎬 Video' if mode == 'video' else '📄 Document'} · switch", callback_data="us_mode"),
+         B(f"📩 PM Copy: {'✅' if us.pm_enabled(prefs) else '❌'}", callback_data="us_pm")],
+        [B("🖼 Thumbnail", callback_data="us_thumb"), B("📂 Leech Dump", callback_data="us_dump")],
+        [B(f"✏️ Name Swap {'✅' if swap_on else '❌'}", callback_data="us_rule:name_swap"),
+         B("📝 Caption", callback_data="us_rule:caption")],
+        [B(f"🔤 Prefix {'✅' if pre_on else '❌'}", callback_data="us_rule:prefix"),
+         B(f"🔡 Suffix {'✅' if suf_on else '❌'}", callback_data="us_rule:suffix")],
+        [B("🍪 Cookies", callback_data="us_ck"), B("❌ Close", callback_data="us_close")],
+    ]
     return text, InlineKeyboardMarkup(rows)
+
+
+def _sub_view(prefs, page, key=None):
+    """Sub menus: rule / thumb / dump / ck. Every one has Back + Close."""
+    B = InlineKeyboardButton
+    nav = [B("⬅️ Back", callback_data="us_home"), B("❌ Close", callback_data="us_close")]
+    if page == "rule":
+        label, help_text = _RULE_HELP[key]
+        if key == "caption":
+            cur = prefs.get("caption") or ""
+            text = (f"⌬ <b>{label}</b>\n┌ <b>Current</b> → {('<code>' + _html.escape(cur) + '</code>') if cur else 'default'}\n"
+                    f"└ <b>Template</b> → {_html.escape(config.LEECH_CAPTION[:60]) if not cur else 'custom'}\n\n{help_text}")
+            rows = [[B("✏️ Set", callback_data=f"us_set:{key}"), B("🗑 Remove", callback_data=f"us_clr:{key}")], nav]
+        else:
+            on, val = _rule_state(prefs, key)
+            text = (f"⌬ <b>{label}</b>\n┌ <b>Status</b> → {_onoff(on)}\n"
+                    f"└ <b>Value</b> → {('<code>' + _html.escape(val) + '</code>') if val else 'none'}\n\n{help_text}")
+            rows = [[B(f"{'✅ Enabled — tap to disable' if not us.rule_off(prefs, key) else '❌ Disabled — tap to enable'}",
+                       callback_data=f"us_tog:{key}")],
+                    [B("✏️ Set", callback_data=f"us_set:{key}"), B("🗑 Remove", callback_data=f"us_clr:{key}")], nav]
+    elif page == "thumb":
+        text = (f"⌬ <b>Thumbnail</b>\n└ <b>Status</b> → {'✅ Set' if prefs['thumb'] else '❌ none (auto from video)'}\n\n"
+                "Used for your uploads. Send a photo after tapping Set.")
+        rows = [[B("🔄 Change" if prefs["thumb"] else "➕ Add", callback_data="us_set:thumb")]]
+        if prefs["thumb"]:
+            rows[0] += [B("🖼 View", callback_data="us_view")]
+            rows.append([B("🗑 Remove", callback_data="us_clr:thumb")])
+        rows.append(nav)
+    elif page == "dump":
+        text = (f"⌬ <b>Leech Dump</b>\n└ <b>Chat</b> → {_dump_text(prefs)}\n\n"
+                "Uploads go to the dump chat and a copy to your PM (if PM Copy is on).\nBot must be admin there. Tap <b>This chat</b> inside the target group/channel, or Set and send its id.")
+        rows = [[B("➕ Set id", callback_data="us_set:dump"), B("📍 This chat", callback_data="us_here")]]
+        if prefs["dump"]:
+            rows.append([B("🗑 Clear", callback_data="us_clr:dump")])
+        rows.append(nav)
+    else:  # cookies
+        text = (f"⌬ <b>yt-dlp Cookies</b>\n└ <b>Status</b> → {_cookie_status(prefs)}\n\n"
+                "Send a <code>cookies.txt</code> (Netscape) after tapping Add. Do this in a private chat.")
+        rows = [[B("🔄 Change" if prefs.get("cookie") else "➕ Add", callback_data="us_set:cookies")]]
+        if prefs.get("cookie"):
+            rows[0].append(B("🗑 Delete", callback_data="us_clr:cookies"))
+            if us.default_cookie_exists():
+                use = "Use default 🍪" if not prefs.get("use_default_cookie") else "Use mine 🍪"
+                rows.append([B(use, callback_data="us_cktoggle")])
+        rows.append(nav)
+    return text, InlineKeyboardMarkup(rows)
+
+
+_PROMPTS = {
+    "name_swap": "Send the <b>Name Swap</b> pattern now.\n<code>pattern:replacement|pattern2:replacement2</code>",
+    "prefix": "Send the <b>Prefix</b> text now. <code>\\s</code> = space.",
+    "suffix": "Send the <b>Suffix</b> text now. <code>\\s</code> = space.",
+    "caption": "Send the <b>Caption</b> template now (HTML ok).\nPlaceholders: <code>{filename} {size} {duration} {quality} {languages} {subtitles} {md5_hash}</code>",
+    "thumb": "Send a <b>photo</b> now to use as your thumbnail.",
+    "dump": "Send the dump <b>chat id</b> now (e.g. <code>-1001234567890</code>) or <code>here</code>.",
+    "cookies": "Send your <b>cookies.txt</b> file now.",
+}
+
+
+async def _render_menu(prefs, page, name, key=None):
+    if page == "home":
+        return _settings_view(prefs, name)
+    return _sub_view(prefs, page, key)
 
 
 async def settings_handler(_, m: Message):
     if not is_authorized(m):
         return await _deny(m)
-    _, uid = _who(m)
-    text, kb = _settings_view(await us.get(uid))
+    first, uid = _who(m)
+    text, kb = _settings_view(await us.get(uid), first)
     await reply_message_async(m, text, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
 
 
@@ -2502,36 +2594,175 @@ async def deldump_handler(_, m: Message):
 
 async def settings_callback_handler(app, cq: CallbackQuery):
     uid = cq.from_user.id
+    chat_id = cq.message.chat.id
+    name = cq.from_user.first_name or "You"
+    d = cq.data
+    arg = d.split(":", 1)[1] if ":" in d else None
     prefs = await us.get(uid)
-    if cq.data == "us_close":
+    _US_PENDING.pop((chat_id, uid), None)          # leaving a prompt cancels it
+    page, key, toast = "home", None, None
+
+    if d == "us_close":
         try:
             await cq.message.delete()
         except Exception:
             pass
         return await cq.answer()
-    if cq.data == "us_view":
+    if d == "us_view":
         if prefs["thumb"]:
-            await app.send_photo(cq.message.chat.id, prefs["thumb"], caption="🖼 Your thumbnail")
+            await app.send_photo(chat_id, prefs["thumb"], caption="🖼 Your thumbnail")
         return await cq.answer()
-    if cq.data == "us_doc":
-        await us.set_mode(uid, "doc")
-    elif cq.data == "us_vid":
-        await us.set_mode(uid, "video")
-    elif cq.data == "us_del":
-        await us.del_thumb(uid)
-    elif cq.data == "us_deldump":
+
+    if d in ("us_mode", "us_doc", "us_vid"):
+        new = {"us_doc": "doc", "us_vid": "video"}.get(d, "video" if prefs["mode"] == "doc" else "doc")
+        await us.set_mode(uid, new)
+        toast = "Upload as " + ("Video" if new == "video" else "Document")
+    elif d == "us_pm":
+        toast = "PM Copy " + ("on" if await us.toggle_pm(uid) else "off")
+    elif d.startswith("us_rule:"):
+        page, key = "rule", arg
+    elif d.startswith("us_tog:"):
+        page, key = "rule", arg
+        toast = f"{_RULES[arg]} " + ("enabled" if await us.toggle_rule(uid, arg) else "disabled")
+    elif d in ("us_thumb", "us_dump", "us_ck"):
+        page = {"us_thumb": "thumb", "us_dump": "dump", "us_ck": "ck"}[d]
+    elif d.startswith("us_clr:"):
+        if arg in ("name_swap", "prefix", "suffix", "caption"):
+            await us.set_rule(uid, arg, "")
+            page, key = "rule", arg
+        elif arg == "thumb":
+            await us.del_thumb(uid)
+            page = "thumb"
+        elif arg == "dump":
+            await us.set_dump(uid, 0)
+            page = "dump"
+        elif arg == "cookies":
+            await us.del_cookie(uid)
+            page = "ck"
+        toast = "Removed"
+    elif d == "us_deldump":
         await us.set_dump(uid, 0)
-    elif cq.data == "us_cktoggle":
+    elif d == "us_cktoggle":
         await us.set_use_default(uid, not prefs.get("use_default_cookie"))
-    elif cq.data == "us_ckdel":
+        page, toast = "ck", "Saved"
+    elif d == "us_ckdel":
         await us.del_cookie(uid)
-    text, kb = _settings_view(await us.get(uid))
+        page, toast = "ck", "Removed"
+    elif d == "us_here":
+        try:
+            probe = await app.send_message(chat_id, "✅ Leech dump set.")
+            await probe.delete()
+            await us.set_dump(uid, chat_id)
+            toast = "Dump set to this chat"
+        except Exception as e:
+            return await cq.answer(f"Bot can't post here: {e}"[:190], show_alert=True)
+        page = "dump"
+    elif d.startswith("us_set:"):
+        page = {"thumb": "thumb", "dump": "dump", "cookies": "ck"}.get(arg, "rule")
+        key = arg if page == "rule" else None
+        _US_PENDING[(chat_id, uid)] = {"key": arg, "msg": cq.message, "ts": time.time(), "page": page, "name": name}
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data={"rule": f"us_rule:{arg}", "thumb": "us_thumb", "dump": "us_dump", "ck": "us_ck"}[page])]])
+        try:
+            await cq.edit_message_text(f"⌬ {_PROMPTS[arg]}\n\n<i>Waiting {_US_PENDING_TTL}s… or /cancel</i>",
+                                       parse_mode=enums.ParseMode.HTML, reply_markup=kb)
+        except Exception:
+            pass
+        return await cq.answer()
+
+    text, kb = await _render_menu(await us.get(uid), page, name, key)
     try:
         await cq.edit_message_text(text, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
     except Exception:
         pass
-    await cq.answer("Saved")
+    await cq.answer(toast or "")
 
+
+def _us_pending_filter(_, __, m):
+    if not m.from_user:
+        return False
+    p = _US_PENDING.get((m.chat.id, m.from_user.id))
+    if not p:
+        return False
+    if time.time() - p["ts"] > _US_PENDING_TTL:
+        _US_PENDING.pop((m.chat.id, m.from_user.id), None)
+        return False
+    if m.text and m.text.startswith("/"):
+        return m.text.split()[0].split("@")[0].lower() == "/cancel"
+    return True
+
+
+async def settings_input_handler(app, m: Message):
+    """Next message after Set/Add on a settings button: text, photo or cookies file."""
+    k = (m.chat.id, m.from_user.id)
+    p = _US_PENDING.pop(k, None)
+    uid = m.from_user.id
+    if not p:
+        return
+    key, menu = p["key"], p["msg"]
+    err, delete_input = None, False
+    text = (m.text or "").strip()
+    try:
+        if text.lower().split("@")[0] == "/cancel":
+            err = "Cancelled."
+        elif key in ("name_swap", "prefix", "suffix", "caption"):
+            if not text:
+                err = "Send text, please."
+            elif key == "caption" and validate_template(text):
+                err = validate_template(text)
+            elif key == "name_swap" and validate_swap(text):
+                err = validate_swap(text)
+            else:
+                await us.set_rule(uid, key, text)
+        elif key == "thumb":
+            ok = m.photo or (m.document and (m.document.mime_type or "").startswith("image/"))
+            if not ok:
+                err = "That is not a photo."
+            else:
+                buf = await app.download_media(m, in_memory=True)
+                await us.set_thumb(uid, bytes(buf.getbuffer()))
+        elif key == "dump":
+            if text.lower() in ("here", "this"):
+                cid = m.chat.id
+            else:
+                try:
+                    cid = int(text)
+                except ValueError:
+                    cid = None
+            if cid is None:
+                err = "Send a numeric chat id like -1001234567890, or `here`."
+            else:
+                probe = await app.send_message(cid, "✅ Leech dump set.")
+                try:
+                    await probe.delete()
+                except Exception:
+                    pass
+                await us.set_dump(uid, cid)
+        elif key == "cookies":
+            delete_input = True
+            if not m.document:
+                err = "Send the cookies.txt as a file."
+            else:
+                buf = await app.download_media(m.document, in_memory=True)
+                err = us.valid_cookies(bytes(buf.getbuffer()))
+                if not err:
+                    await us.set_cookie(uid, bytes(buf.getbuffer()))
+    except Exception as e:
+        err = f"{e}"[:200]
+    if delete_input or key in ("name_swap", "prefix", "suffix", "caption", "thumb", "dump"):
+        try:
+            await m.delete()                 # keep the chat clean (cookies = login, always delete)
+        except Exception:
+            pass
+    page = p["page"]
+    rk = key if page == "rule" else None
+    body, kb = await _render_menu(await us.get(uid), page, p["name"], rk)
+    if err:
+        body = f"❌ {_html.escape(err)}\n\n" + body if err != "Cancelled." else body
+    try:
+        await menu.edit_text(body, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        pass
+    raise StopPropagation
 
 
 # ================= OWNER TOOLS: restart, log, authorize =================
@@ -2778,6 +3009,7 @@ def register_handlers(app, aria2_api, state_vars):
     app.on_callback_query(filters.regex("^botrestart"))(restart_callback_handler)
 
     app.on_message(cmd(["settings", "usetting", "us"]))(settings_handler)
+    app.on_message(filters.create(_us_pending_filter), group=-2)(settings_input_handler)
     app.on_message(cmd("setthumb"))(setthumb_handler)
     app.on_message(cmd("delthumb"))(delthumb_handler)
     app.on_message(cmd("setdump"))(setdump_handler)

@@ -15,10 +15,11 @@ LOGGER = logging.getLogger(__name__)
 
 def effective_rules(prefs):
     """User value wins; empty falls back to config default (same as Leechv2)."""
+    off = (prefs.get("off") or "").split(",")      # rules switched off with the /settings buttons
     return (
-        (prefs.get("prefix") or config.LEECH_PREFIX or ""),
-        (prefs.get("suffix") or config.LEECH_SUFFIX or ""),
-        (prefs.get("name_swap") or config.LEECH_NAME_SWAP or ""),
+        "" if "prefix" in off else (prefs.get("prefix") or config.LEECH_PREFIX or ""),
+        "" if "suffix" in off else (prefs.get("suffix") or config.LEECH_SUFFIX or ""),
+        "" if "name_swap" in off else (prefs.get("name_swap") or config.LEECH_NAME_SWAP or ""),
     )
 
 

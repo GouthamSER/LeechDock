@@ -62,37 +62,15 @@ def is_video(path):
 
 # ───────── load / save ─────────
 
-def _json_read_sync():
-    try:
-        with open(JSON_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        # corrupt file: keep a copy so the next write does not silently wipe every user's settings
-        try:
-            shutil.copy2(JSON_PATH, JSON_PATH + ".corrupt")
-        except OSError:
-            pass
-        print(f"⚠️ {JSON_PATH} unreadable ({e}); copy kept as .corrupt")
-        return {}
-
-
-def _json_write_sync(data):
-    tmp = JSON_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:     # atomic: write temp, then replace
-        json.dump(data, f)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, JSON_PATH)
-
-
 async def _json_read():
-    return await asyncio.to_thread(_json_read_sync)
+    try:
+        return await asyncio.to_thread(lambda: json.load(open(JSON_PATH)))
+    except Exception:
+        return {}
 
 
 async def _json_write(data):
-    await asyncio.to_thread(_json_write_sync, data)
+    await asyncio.to_thread(lambda: json.dump(data, open(JSON_PATH, "w")))
 
 
 async def get(uid):
@@ -100,7 +78,7 @@ async def get(uid):
     if uid in _cache:
         return _cache[uid]
     mode, thumb, dump = "doc", None, 0
-    rules = {"prefix": "", "suffix": "", "name_swap": "", "caption": ""}
+    rules = {"prefix": "", "suffix": "", "name_swap": "", "caption": "", "off": "", "pm": ""}
     cookie, use_def = None, False
     col = _collection()
     try:
@@ -160,9 +138,39 @@ async def set_dump(uid, chat_id):
 
 async def set_rule(uid, key, value):
     """key in prefix | suffix | name_swap | caption. Empty value clears it."""
-    assert key in ("prefix", "suffix", "name_swap", "caption")
+    assert key in ("prefix", "suffix", "name_swap", "caption", "off", "pm")
     (await get(uid))[key] = value
     await _save(uid, **{key: value})
+
+
+def rule_off(prefs, key):
+    """True if the user switched this rule (name_swap | prefix | suffix) off with its button."""
+    return key in (prefs.get("off") or "").split(",")
+
+
+async def toggle_rule(uid, key):
+    """Flip a rule on/off without losing its value. Returns the new 'enabled' state."""
+    s = await get(uid)
+    off = {x for x in (s.get("off") or "").split(",") if x}
+    if key in off:
+        off.discard(key)
+    else:
+        off.add(key)
+    await set_rule(uid, "off", ",".join(sorted(off)))
+    return key not in off
+
+
+def pm_enabled(prefs):
+    """Per-user PM copy switch; unset = bot default (config.LEECH_PM)."""
+    v = prefs.get("pm") or ""
+    return config.LEECH_PM if not v else v == "on"
+
+
+async def toggle_pm(uid):
+    s = await get(uid)
+    new = not pm_enabled(s)
+    await set_rule(uid, "pm", "on" if new else "off")
+    return new
 
 
 async def set_mode(uid, mode):

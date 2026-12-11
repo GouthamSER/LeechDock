@@ -44,8 +44,6 @@ LOW_RAM_PREFS = {
     "send_buffer_watermark": 500,
     "send_buffer_low_watermark": 10,
     "send_buffer_watermark_factor": 50,
-    "max_active_downloads": 5,
-    "max_active_torrents": 10,
     "max_active_checking_torrents": 1,
     "dht": True,
     "pex": True,
@@ -97,6 +95,9 @@ def version():
 async def _apply_prefs(c):
     """Best effort, runs once per client. Unknown keys are ignored by qBit."""
     prefs = dict(LOW_RAM_PREFS)
+    n = max(1, int(config.QBIT_MAX_ACTIVE))
+    prefs["max_active_downloads"] = n          # the rest wait in qBit's queue
+    prefs["max_active_torrents"] = n + 5
     prefs["save_path"] = os.path.abspath(config.DOWNLOAD_DIR)
     prefs["add_trackers_enabled"] = True
     prefs["add_trackers"] = "\n".join(trackers.get())
