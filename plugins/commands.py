@@ -214,51 +214,112 @@ async def extract_file(
     start_time = time.time()
     TAR_EXTS   = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
 
-    def _send_progress(done, total):
-        """Push live extraction stats into the dashboard (called from worker thread)."""
-        elapsed = time.time() - start_time
-        speed   = done / elapsed if elapsed > 0 else 0
-        entry   = GLOBAL_STATE["ACTIVE"].get(progress_gid) if progress_gid else None
+    last_push = [0.0]
+
+    def _send_progress(done, total, force=False):
+        """Push live extraction stats into the dashboard (called from the worker thread).
+        Throttled to ~1/s; also the place where a cancel stops the extraction (even mid-file)."""
+        entry = GLOBAL_STATE["ACTIVE"].get(progress_gid) if progress_gid else None
+        if entry is not None and entry.get("cancel"):
+            raise Exception("Extraction cancelled by user.")
+        now = time.time()
+        if not force and now - last_push[0] < 1:
+            return
+        last_push[0] = now
+        elapsed = now - start_time
+        speed = done / elapsed if elapsed > 0 else 0
         if entry is not None:
-            if entry.get("cancel"):
-                raise Exception("Extraction cancelled by user.")
-            entry["progress"] = {"done": done, "total": total, "speed": speed}
+            entry["progress"] = {"done": min(done, total) if total else done, "total": max(total, 1), "speed": speed}
+
+    def _stream(src, dest, counter, total):
+        """Copy src -> dest in 1 MiB chunks, reporting real-time progress (and honouring cancel) per chunk."""
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as out:
+            while True:
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+                counter[0] += len(chunk)
+                _send_progress(counter[0], total)
+
+    def _safe(path):
+        """Join onto the extract dir; refuse anything that would land outside it ('../' tricks)."""
+        base = os.path.realpath(ed)
+        dest = os.path.realpath(os.path.join(ed, path))
+        return dest if (dest == base or dest.startswith(base + os.sep)) else None
 
     # ── .7z extraction with py7zr callback ────────────────────────────────
     if lower.endswith(".7z"):
         def _extract_7z():
-            # Get total uncompressed size upfront
             with py7zr.SevenZipFile(fp, mode="r") as arc:
-                total = sum(
-                    (i.uncompressed or 0)
-                    for i in arc.list()
-                )
+                total = sum((i.uncompressed or 0) for i in arc.list())
+            _send_progress(0, total, force=True)
 
-            done_bytes = [0]
-            last_edit  = [0.0]
+            done = [0]
+
+            # py7zr >= 1.0: write every file ourselves through a writer factory. Every chunk passes
+            # through write(), so progress is byte-exact AND a cancel really stops the extraction
+            # (an exception raised from a py7zr *callback* only kills its reporter thread).
+            class _DiskIO(py7zr.io.Py7zIO):
+                def __init__(self, filename):
+                    os.makedirs(os.path.dirname(filename) or ".", exist_ok=True)
+                    self._f = open(filename, "wb")
+                    self._n = 0
+
+                def write(self, data):
+                    _send_progress(done[0], total)              # raises on cancel
+                    self._f.write(data)
+                    self._n += len(data)
+                    done[0] += len(data)
+                    return len(data)
+
+                def read(self, size=None): return b""
+                def seek(self, offset, whence=0): return 0
+                def flush(self): self._f.flush()
+                def size(self): return self._n
+                def close(self): self._f.close()
+
+            class _DiskFactory(py7zr.io.WriterFactory):
+                def create(self, filename):
+                    return _DiskIO(filename)
+
+            try:
+                with py7zr.SevenZipFile(fp, mode="r") as arc:
+                    arc.extractall(path=ed, factory=_DiskFactory())
+                _send_progress(done[0], total, force=True)
+                return True, "Extracted with py7zr."
+            except TypeError:
+                pass        # older py7zr without factory= : fall back to callbacks (no mid-file cancel)
+
+            finished, cur = [0], [0]
 
             class _ProgressCB(py7zr.callbacks.ExtractCallback):
                 def report_start_preparation(self): pass
                 def report_postprocess(self):        pass
                 def report_warning(self, w):         pass
-                def report_update(self, decompressed_bytes): pass   # required by py7zr >= 1.0
+                def report_start(self, path, size):  pass
 
-                def report_start(self, path, size):
-                    pass  # size = compressed chunk size, not useful here
+                def report_update(self, decompressed_bytes):
+                    try:
+                        cur[0] += int(decompressed_bytes)
+                    except (TypeError, ValueError):
+                        return
+                    _send_progress(finished[0] + cur[0], total)
 
                 def report_end(self, path, wrote_bytes):
                     try:
-                        done_bytes[0] += int(wrote_bytes)   # py7zr >= 1.0 passes a str
+                        finished[0] += int(wrote_bytes)
                     except (TypeError, ValueError):
                         pass
-                    now = time.time()
-                    if now - last_edit[0] >= 3:
-                        last_edit[0] = now
-                        _send_progress(done_bytes[0], total)
+                    cur[0] = 0
+                    _send_progress(finished[0], total)
 
             with py7zr.SevenZipFile(fp, mode="r") as arc:
                 arc.extractall(path=ed, callback=_ProgressCB())
-
+            entry = GLOBAL_STATE["ACTIVE"].get(progress_gid) if progress_gid else None
+            if entry is not None and entry.get("cancel"):
+                raise Exception("Extraction cancelled by user.")
             return True, "Extracted with py7zr."
 
         try:
@@ -266,23 +327,24 @@ async def extract_file(
         except Exception as e:
             return False, str(e)
 
-    # ── .zip extraction (file-by-file progress) ────────────────────────────
+    # ── .zip extraction (streamed: progress moves inside big files too) ───
     elif lower.endswith(".zip"):
         def _extract_zip():
             with zipfile.ZipFile(fp, "r") as zf:
-                infos     = zf.infolist()
-                total     = sum(i.file_size for i in infos)
-                done_bytes = 0
-                last_edit  = 0.0
-
+                infos = zf.infolist()
+                total = sum(i.file_size for i in infos)
+                _send_progress(0, total, force=True)
+                done = [0]
                 for info in infos:
-                    zf.extract(info, ed)
-                    done_bytes += info.file_size
-                    now = time.time()
-                    if now - last_edit >= 3:
-                        last_edit = now
-                        _send_progress(done_bytes, total)
-
+                    dest = _safe(info.filename)
+                    if dest is None:
+                        continue                       # path traversal - skip, never write outside
+                    if info.is_dir():
+                        os.makedirs(dest, exist_ok=True)
+                        continue
+                    with zf.open(info) as src:
+                        _stream(src, dest, done, total)
+                _send_progress(done[0], total, force=True)
             return True, "Extracted with zipfile."
 
         try:
@@ -294,23 +356,23 @@ async def extract_file(
     elif lower.endswith(TAR_EXTS):
         def _extract_tar():
             with tarfile.open(fp, "r:*") as tf:
-                members    = tf.getmembers()
-                total      = sum(m.size for m in members)
-                done_bytes = 0
-                last_edit  = 0.0
-
-                base = os.path.realpath(ed)
+                members = tf.getmembers()
+                total = sum(m.size for m in members if m.isfile())
+                _send_progress(0, total, force=True)
+                done = [0]
                 for m in members:
-                    dest = os.path.realpath(os.path.join(ed, m.name))
-                    if not (dest == base or dest.startswith(base + os.sep)):
-                        continue  # path traversal ("../") — skip, never write outside
-                    tf.extract(m, ed)
-                    done_bytes += m.size
-                    now = time.time()
-                    if now - last_edit >= 3:
-                        last_edit = now
-                        _send_progress(done_bytes, total)
-
+                    dest = _safe(m.name)
+                    if dest is None:
+                        continue
+                    if m.isdir():
+                        os.makedirs(dest, exist_ok=True)
+                    elif m.isfile():
+                        src = tf.extractfile(m)
+                        if src is not None:
+                            with src:
+                                _stream(src, dest, done, total)
+                    # links / devices are skipped on purpose (safer than recreating them)
+                _send_progress(done[0], total, force=True)
             return True, "Extracted with tarfile."
 
         try:
