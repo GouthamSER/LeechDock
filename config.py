@@ -101,7 +101,7 @@ QBIT_PASSWORD = get_env_variable("QBIT_PASSWORD", "")
 RESUME_TASKS = get_env_variable("RESUME_TASKS", "True").strip().lower() in ("1", "true", "yes", "on")
 RESUME_MAX_TRIES = int(get_env_variable("RESUME_MAX_TRIES", 3))    # give up after this many restarts of one task
 # Torrents downloading at the same time (the rest wait in the queue). Raise on a bigger box.
-QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 10))
+QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 8))
 # Give up on a torrent that makes zero progress for this many seconds (0 = never)
 QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 0))
 
@@ -129,7 +129,7 @@ AUTH_CHATS = _id_list("AUTH_CHATS")
 # Parallel Telegram uploads
 # Max files uploading at once across ALL tasks. 0 = no cap (Leechv2 style: each task uploads its
 # files one by one, tasks run in parallel and share the bandwidth).
-MAX_UPLOADS = int(get_env_variable("MAX_UPLOADS", 0))
+MAX_UPLOADS = int(get_env_variable("MAX_UPLOADS", 2))
 # Telegram files downloaded at once (reply-to-file leech, /l -i N). Lower = fewer FLOOD_WAITs.
 MAX_TG_DOWNLOADS = max(1, int(get_env_variable("MAX_TG_DOWNLOADS", 2) or 2))
 # Parallel file-part streams per upload inside the Telegram client (1 = safest vs FLOOD_WAIT)
