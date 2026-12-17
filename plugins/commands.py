@@ -1040,11 +1040,16 @@ async def _qb_one(app, m, source, torrent_bytes, extract_mode, rename_to, zip_op
         return await reply_message_async(m, "❌ That file is not a valid .torrent.", parse_mode=None)
 
     tag = f"ldm{int(time.time() * 1000) % 10**10}"
+    src = torrent_bytes if torrent_bytes is not None else source
     try:
-        h = await qb.add(torrent_bytes if torrent_bytes is not None else source, tag)
+        if not await qb.alive():                      # qBit down? give the supervisor a moment to restart it
+            await qb.wait_ready(90)
+        h = await qb.add(src, tag)
     except Exception as e:
         return await reply_message_async(
-            m, f"❌ qBittorrent add failed: {e}\n(Is qbittorrent-nox running on port {config.QBIT_PORT}?)",
+            m, f"❌ qBittorrent is down and did not come back in time: {e}\n"
+               "It is usually killed for lack of RAM. The bot restarts it by itself - send the torrent again in a minute, "
+               "and lower the number of parallel torrents (QBIT_MAX_ACTIVE) if this repeats.",
             parse_mode=None)
 
     gid = f"qb{h[:12]}"
@@ -1053,7 +1058,7 @@ async def _qb_one(app, m, source, torrent_bytes, extract_mode, rename_to, zip_op
         return await reply_message_async(m, "⚠️ That torrent is already being leeched.", parse_mode=None)
 
     await _run_task(
-        app, m, gid, _qbit_tracker(h), extract_mode,
+        app, m, gid, _qbit_tracker(h, src), extract_mode,
         mode_tag="#Extract | #qBit" if extract_mode else "#Leech | #qBit",
         rename_to=rename_to, engine=f"qBittorrent v{qb.version()}", extra_state={"engine_id": "qbit", "hash": h},
         zip_opt=zip_opt, new_dash=new_dash, rec=rec
@@ -1245,9 +1250,11 @@ def _aria_tracker(dl, extra_cleanup=()):
     return tracker
 
 
-def _qbit_tracker(h):
+def _qbit_tracker(h, source=None):
     async def tracker(entry, gid):
+        nonlocal h
         fails = 0
+        readds = 0
         meta_since = None
         disk_checked = False
         last_done, last_move, last_reann = -1, time.time(), 0
@@ -1268,7 +1275,28 @@ def _qbit_tracker(h):
                 print(f"qBit poll error: {e}")
             if t is None:
                 if fails >= 5:
-                    return {"ok": False, "err": "torrent vanished from qBittorrent", "name": entry.get("name", "?")}
+                    # qBit died (OOM kill?) or lost the torrent: wait for the supervisor to bring qBit
+                    # back, then put the torrent back (files already on disk are rechecked, not re-downloaded)
+                    if source is not None and readds < 3:
+                        entry["status"] = "Waiting for qBittorrent…"
+                        if await qb.wait_ready(150):
+                            try:
+                                t2 = await qb.info(h)
+                            except Exception:
+                                t2 = None
+                            if t2 is None:
+                                try:
+                                    h = await qb.add(source, f"ldm{int(time.time() * 1000) % 10**10}")
+                                    readds += 1
+                                    print(f"♻️ qBit: torrent re-added after qBit restart ({readds}/3)")
+                                except Exception as e:
+                                    print(f"qBit re-add failed: {e!r}")
+                                    readds += 1
+                            fails = 0
+                            await asyncio.sleep(2)
+                            continue
+                    return {"ok": False, "err": "qBittorrent stopped (probably out of RAM) and the torrent could not be restored - send it again",
+                            "name": entry.get("name", "?")}
                 await asyncio.sleep(2)
                 continue
 
@@ -3157,7 +3185,14 @@ async def on_startup(app):
         finally:
             _rm_path(RESTART_FILE)
 
-    # 3) tasks that were running when the bot crashed / was OOM-killed / restarted
+    # 3) keep qBittorrent alive (it gets OOM-killed on small hosts) and tell the owner when it was restarted
+    async def _qb_event(ok):
+        if config.OWNER_ID != _OWNER_PLACEHOLDER:
+            await app.send_message(config.OWNER_ID, "⚠️ qBittorrent had stopped (probably out of RAM) — " +
+                                   ("restarted, running torrents are re-attached." if ok else "restart FAILED, check qbit.log."))
+    asyncio.create_task(qb.supervise(_qb_event))
+
+    # 4) tasks that were running when the bot crashed / was OOM-killed / restarted
     asyncio.create_task(resume_tasks(app))
 
 

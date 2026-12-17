@@ -12,6 +12,9 @@ import base64
 import hashlib
 import os
 import re
+import shutil
+import subprocess
+import time
 
 import config
 from plugins import trackers
@@ -76,6 +79,10 @@ async def get_client():
     async with _client_lock:
         if _client is not None and not _client.closed:
             return _client
+        if not await alive():
+            # do NOT call create_client while qBit is down: a failed connect leaks an aiohttp session
+            # ("Unclosed client session" in the log)
+            raise RuntimeError("qBittorrent is not running (killed? out of memory?) - restarting it")
         url = f"http://{config.QBIT_HOST}:{config.QBIT_PORT}/api/v2/"
         user = config.QBIT_USERNAME or None
         pw = config.QBIT_PASSWORD or None
@@ -92,10 +99,24 @@ def version():
     return _version
 
 
+def active_limit():
+    """Torrents downloading at once. QBIT_MAX_ACTIVE if set, else sized by RAM: a small box that
+    runs too many torrents gets qBittorrent OOM-killed (= every task fails)."""
+    n = int(config.QBIT_MAX_ACTIVE or 0)
+    if n > 0:
+        return n
+    try:
+        import psutil
+        gb = psutil.virtual_memory().total / 2**30
+    except Exception:
+        return 3
+    return 3 if gb <= 1.2 else 5 if gb <= 2.5 else 8 if gb <= 4.5 else 12
+
+
 async def _apply_prefs(c):
     """Best effort, runs once per client. Unknown keys are ignored by qBit."""
     prefs = dict(LOW_RAM_PREFS)
-    n = max(1, int(config.QBIT_MAX_ACTIVE))
+    n = active_limit()
     prefs["max_active_downloads"] = n          # the rest wait in qBit's queue
     prefs["max_active_torrents"] = n + 5
     prefs["save_path"] = os.path.abspath(config.DOWNLOAD_DIR)
@@ -114,6 +135,109 @@ async def set_trackers(tracker_list):
         await c.app.set_preferences({"add_trackers_enabled": True, "add_trackers": "\n".join(tracker_list)})
     except Exception as e:
         print(f"⚠️ qBit trackers not updated: {e}")
+
+
+# ───────────────────────── keep qBit alive ─────────────────────────
+# qbittorrent-nox can be killed (OOM!) while the bot lives on. start.sh only starts it once, so
+# without this every torrent dies with "torrent vanished" / "Cannot connect to host 127.0.0.1".
+
+_last_restart = 0.0
+
+
+async def alive():
+    """Raw WebUI probe (no client, no lock)."""
+    try:
+        import aiohttp
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as ses:
+            async with ses.get(f"http://{config.QBIT_HOST}:{config.QBIT_PORT}/api/v2/app/version") as r:
+                return r.status == 200
+    except Exception:
+        return False
+
+
+async def restart_process():
+    """Kill whatever is left of qbittorrent-nox and start it again with the same profile as start.sh.
+    Its own session files bring the torrents back (progress is rechecked from disk)."""
+    global _client, _last_restart
+    exe = shutil.which("qbittorrent-nox")
+    if not exe:
+        return False
+    _last_restart = time.time()
+    old, _client = _client, None
+    if old is not None:
+        try:
+            await old.close()                          # release its aiohttp session
+        except Exception:
+            pass
+    try:
+        k = await asyncio.create_subprocess_exec("pkill", "-9", "-f", "qbittorrent-nox",
+                                                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        await k.wait()
+    except Exception:
+        pass
+    await asyncio.sleep(2)
+    prof = os.path.abspath(".qbit")
+    conf = os.path.join(prof, "qBittorrent", "config", "qBittorrent.conf")
+    if not os.path.exists(conf):                       # profile gone -> rebuild the same minimal config
+        os.makedirs(os.path.dirname(conf), exist_ok=True)
+        with open(conf, "w") as f:
+            f.write("[LegalNotice]\nAccepted=true\n\n[Preferences]\nWebUI\\Address=127.0.0.1\n"
+                    f"WebUI\\Port={config.QBIT_PORT}\nWebUI\\LocalHostAuth=false\nWebUI\\CSRFProtection=false\n"
+                    "WebUI\\HostHeaderValidation=false\n"
+                    f"Downloads\\SavePath={os.path.abspath(config.DOWNLOAD_DIR)}\n")
+    log = open("qbit.log", "ab")
+    subprocess.Popen([exe, f"--profile={prof}", "--confirm-legal-notice"], stdout=log, stderr=subprocess.STDOUT,
+                     start_new_session=True)
+    _client = None                                     # new session: re-create client + re-apply prefs
+    return True
+
+
+async def wait_ready(timeout=120):
+    """Wait until the WebUI answers (the supervisor restarts it if it is down)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if await alive():
+            return True
+        await asyncio.sleep(2)
+    return False
+
+
+async def supervise(on_event=None):
+    """Background task: if qBit stops answering twice in a row, restart it."""
+    if not (QBIT_AVAILABLE and shutil.which("qbittorrent-nox")):
+        return
+    down = 0
+    while True:
+        await asyncio.sleep(10)
+        if await alive():
+            down = 0
+            continue
+        down += 1
+        if down < 2 or time.time() - _last_restart < 20:
+            continue
+        print("⚠️ qBittorrent is not answering - restarting it")
+        ok = False
+        try:
+            ok = await restart_process()
+            ok = ok and await wait_ready(60)
+        except Exception as e:
+            print(f"❌ qBittorrent restart failed: {e!r}")
+        down = 0
+        print("✅ qBittorrent restarted" if ok else "❌ qBittorrent did not come back")
+        if not ok:
+            try:
+                import psutil
+                print(f"   RAM used {psutil.virtual_memory().percent:.0f}% - qBit is usually killed by the OOM killer")
+                with open("qbit.log", "rb") as f:
+                    f.seek(max(0, os.path.getsize("qbit.log") - 800))
+                    print("   qbit.log tail:", f.read().decode("utf-8", "replace").strip()[-600:])
+            except Exception:
+                pass
+        if on_event:
+            try:
+                await on_event(ok)
+            except Exception:
+                pass
 
 
 async def ping():
