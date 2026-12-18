@@ -102,9 +102,9 @@ RESUME_TASKS = get_env_variable("RESUME_TASKS", "True").strip().lower() in ("1",
 RESUME_MAX_TRIES = int(get_env_variable("RESUME_MAX_TRIES", 3))    # give up after this many restarts of one task
 # Torrents downloading at the same time (the rest wait in the queue). 0 = auto by RAM:
 # <=1GB: 3, <=2GB: 5, <=4GB: 8, more: 12. Too high on a small box = qBittorrent gets OOM-killed.
-QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 10))   # 0 = auto (sized by RAM)
+QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 0))   # 0 = auto (sized by RAM)
 # Give up on a torrent that makes zero progress for this many seconds (0 = never)
-QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 0)
+QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 1800))
 
 # =================
 # Access control
@@ -130,14 +130,19 @@ AUTH_CHATS = _id_list("AUTH_CHATS")
 # Parallel Telegram uploads
 # Max files uploading at once across ALL tasks. 0 = no cap (Leechv2 style: each task uploads its
 # files one by one, tasks run in parallel and share the bandwidth).
-MAX_UPLOADS = int(get_env_variable("MAX_UPLOADS", 2))
+MAX_UPLOADS = int(get_env_variable("MAX_UPLOADS", 0))
 # Telegram files downloaded at once (reply-to-file leech, /l -i N). Lower = fewer FLOOD_WAITs.
 MAX_TG_DOWNLOADS = max(1, int(get_env_variable("MAX_TG_DOWNLOADS", 2) or 2))
 # Parallel file-part streams per upload inside the Telegram client (1 = safest vs FLOOD_WAIT)
-MAX_TRANSMISSIONS = max(1, int(get_env_variable("MAX_TRANSMISSIONS", 2) or 2))   # 0 = Semaphore(0) = uploads hang forever
+MAX_TRANSMISSIONS = max(1, int(get_env_variable("MAX_TRANSMISSIONS", 1) or 1))   # 0 = Semaphore(0) = uploads hang forever
 # Files bigger than this are split into .001 .002 ... parts (bytes).
 # Default 1.95GiB (safe for the 2GB bot limit). Premium uploader: 3.9GiB. 0 = never split.
 SPLIT_SIZE = int(get_env_variable("SPLIT_SIZE", int(1.95 * 1024**3)))
+# Optional Pyrogram session string of a Telegram PREMIUM account -> files up to 3.9GiB are uploaded by
+# that account instead of splitting at 1.95GiB. FULL ACCOUNT ACCESS: use your own account, keep it secret.
+# The account must be a member of the dump / target chat (it cannot post into a user's private chat with the bot).
+USER_SESSION = get_env_variable("USER_SESSION", "") or ""
+USER_SPLIT_SIZE = int(get_env_variable("USER_SPLIT_SIZE", int(3.9 * 1024**3)))
 # Default caption (per-user override: /setcaption). Placeholders: {filename} {size} {duration}
 # {quality} {languages} {subtitles} {md5_hash}. HTML allowed. Lines using video-only
 # placeholders are dropped for non-video files.

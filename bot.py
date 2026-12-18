@@ -1,6 +1,7 @@
 # bot.py
 
 import os
+import asyncio
 import time
 import threading
 import shutil
@@ -177,14 +178,46 @@ if __name__ == "__main__":
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 300)
 
+    async def _start_user_client():
+        """Optional premium user session for 4GB uploads. Never blocks / kills the bot."""
+        sess = (config.USER_SESSION or "").strip()
+        if not sess:
+            return
+        for attempt in range(1, 4):
+            try:
+                uc = Client("leechdock_user", api_id=API_ID, api_hash=API_HASH, session_string=sess,
+                            in_memory=True, no_updates=True)
+                await uc.start()
+                me = await uc.get_me()
+                GLOBAL_STATE["USER_APP"] = uc
+                GLOBAL_STATE["USER_PREMIUM"] = bool(getattr(me, "is_premium", False))
+                if GLOBAL_STATE["USER_PREMIUM"]:
+                    print(f"✅ User session ready ({me.first_name}, Premium) - files up to "
+                          f"{config.USER_SPLIT_SIZE / 1024**3:.1f}GiB go through it.")
+                else:
+                    print(f"⚠️ User session {me.first_name} is NOT Telegram Premium - 4GB upload disabled, "
+                          f"using bot with {config.SPLIT_SIZE / 1024**3:.2f}GiB splits.")
+                return
+            except Exception as e:
+                print(f"⚠️ User session start failed ({e.__class__.__name__}: {e}) try {attempt}/3")
+                await asyncio.sleep(10 * attempt)
+        print("❌ USER_SESSION invalid/expired - using the bot only.")
+
     async def _main():
         await _start_with_retry()
         try:
             await on_startup(app)      # command menu + restart notice + saved auth
         except Exception as e:
             print(f"⚠️ startup hook failed: {e}")
+        asyncio.create_task(_start_user_client())
         print("✅ Bot is up.")
         await idle()
+        uc = GLOBAL_STATE.get("USER_APP")
+        if uc is not None:
+            try:
+                await uc.stop()
+            except Exception:
+                pass
         await app.stop()
 
     app.run(_main())
