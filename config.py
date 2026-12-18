@@ -102,7 +102,7 @@ RESUME_TASKS = get_env_variable("RESUME_TASKS", "True").strip().lower() in ("1",
 RESUME_MAX_TRIES = int(get_env_variable("RESUME_MAX_TRIES", 3))    # give up after this many restarts of one task
 # Torrents downloading at the same time (the rest wait in the queue). 0 = auto by RAM:
 # <=1GB: 3, <=2GB: 5, <=4GB: 8, more: 12. Too high on a small box = qBittorrent gets OOM-killed.
-QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 0))   # 0 = auto (sized by RAM)
+QBIT_MAX_ACTIVE = int(get_env_variable("QBIT_MAX_ACTIVE", 8))   # 0 = auto (sized by RAM)
 # Give up on a torrent that makes zero progress for this many seconds (0 = never)
 QBIT_STALL_TIMEOUT = int(get_env_variable("QBIT_STALL_TIMEOUT", 2800))
 
