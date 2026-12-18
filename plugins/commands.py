@@ -574,6 +574,37 @@ async def _copy_to_pm(sent, pm_chat, notes):
             return
 
 
+def user_client():
+    """Premium user-session client, or None (missing / not Premium / failed to start)."""
+    uc = GLOBAL_STATE.get("USER_APP")
+    return uc if uc is not None and GLOBAL_STATE.get("USER_PREMIUM") else None
+
+
+def _user_can_post(chat_id):
+    """User account can't post into a private chat with the bot - only groups / channels it joined."""
+    try:
+        return int(chat_id) < 0
+    except Exception:
+        return True      # @username of a channel / group
+
+
+async def _copy_via_bot(app, from_chat, msg_id, pm_chat, notes):
+    """Message was sent by the user account: bot copies it (server side, no re-upload) to the PM."""
+    for _ in range(2):
+        try:
+            await app.copy_message(pm_chat, from_chat, msg_id)
+            return
+        except FloodWait as e:
+            await asyncio.sleep(e.value + 1)
+        except Exception as e:
+            msg = "PM copy failed - open the bot and send /start" if "PEER_ID_INVALID" in str(e) or "USER_IS_BLOCKED" in str(e) \
+                else f"PM copy failed (bot must be in the chat): {e.__class__.__name__}"
+            print(f"⚠️ {msg}: {e!r}")
+            if notes is not None and msg not in notes:
+                notes.append(msg)
+            return
+
+
 async def upload_file(app, target_chat, file_path, name, file_size, gid, pm_chat=None, notes=None):
     """Upload one file (auto-split above SPLIT_SIZE). Returns (ok, error_text)."""
     async with (UPLOAD_SEMAPHORE or _NoSlot()):
@@ -592,6 +623,16 @@ async def upload_file(app, target_chat, file_path, name, file_size, gid, pm_chat
             _, media = await build_caption(tpl, file_path, name, file_size)   # primes ffprobe once
 
             limit = config.SPLIT_SIZE
+            uc = user_client()
+            use_user = bool(uc and _user_can_post(target_chat) and limit and file_size > limit
+                            and file_size <= config.USER_SPLIT_SIZE)
+            if use_user:
+                limit = 0                                   # one piece, premium account uploads it
+            elif uc and _user_can_post(target_chat) and limit and file_size > config.USER_SPLIT_SIZE:
+                limit = config.USER_SPLIT_SIZE              # still fewer parts than the bot would need
+                use_user = True
+            elif uc and not _user_can_post(target_chat) and limit and file_size > limit and notes is not None:
+                notes.append("4GB upload needs a dump chat (user account can't post in PM) - split instead")
             if limit and file_size > limit:
                 entry["status"] = "Splitting"
                 parts = await asyncio.to_thread(split_file, file_path, limit)
@@ -600,7 +641,7 @@ async def upload_file(app, target_chat, file_path, name, file_size, gid, pm_chat
 
             total = sum(os.path.getsize(p) for p in parts)
             offset = 0
-            for part in parts:
+            for part in list(parts):
                 psize = os.path.getsize(part)
                 pname = name if len(parts) == 1 else os.path.basename(part)
                 kind, thumb, extra, auto_thumb = "doc", prefs["thumb"], None, None
@@ -613,10 +654,42 @@ async def upload_file(app, target_chat, file_path, name, file_size, gid, pm_chat
                     extra = {"duration": int(dur), "width": w, "height": h, "supports_streaming": True}
                 try:
                     cap, media = await build_caption(tpl, file_path, pname, psize, media)
-                    sent = await _send_with_retry(app, target_chat, part, gid, offset, total,
-                                                  cap, kind, thumb, extra)
+                    sent = None
+                    if use_user and uc is not None and psize > config.SPLIT_SIZE:
+                        try:
+                            sent = await _send_with_retry(uc, target_chat, part, gid, offset, total,
+                                                          cap, kind, thumb, extra)
+                        except Exception as ue:
+                            if CANCEL_MSG in str(ue):
+                                raise
+                            print(f"⚠️ User-session upload failed ({ue!r}); falling back to bot + splitting")
+                            if notes is not None:
+                                notes.append(f"User account upload failed ({ue.__class__.__name__}) - used bot with splits")
+                            use_user = False
+                            if len(parts) > 1:
+                                raise                     # parts too big for the bot; cannot recover
+                            entry["status"] = "Splitting"
+                            sub = await asyncio.to_thread(split_file, part, config.SPLIT_SIZE)
+                            await asyncio.to_thread(_rm_path, part)
+                            parts[:] = sub                # cleanup in `finally` sees the new parts
+                            entry["status"] = "Upload"
+                            for sp in sub:
+                                ssize = os.path.getsize(sp)
+                                scap, media = await build_caption(tpl, file_path, os.path.basename(sp), ssize, media)
+                                ssent = await _send_with_retry(app, target_chat, sp, gid, offset, total,
+                                                               scap, "doc", prefs["thumb"], None)
+                                offset += ssize
+                                if pm_chat and ssent is not None:
+                                    await _copy_to_pm(ssent, pm_chat, notes)
+                            psize = 0
+                    else:
+                        sent = await _send_with_retry(app, target_chat, part, gid, offset, total,
+                                                      cap, kind, thumb, extra)
                     if pm_chat and sent is not None:
-                        await _copy_to_pm(sent, pm_chat, notes)
+                        if getattr(sent, "_client", app) is app:
+                            await _copy_to_pm(sent, pm_chat, notes)
+                        else:
+                            await _copy_via_bot(app, target_chat, sent.id, pm_chat, notes)
                 finally:
                     if auto_thumb:
                         await asyncio.to_thread(_rm_path, auto_thumb)
